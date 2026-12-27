@@ -19,6 +19,8 @@ A public bucket or an open security group usually starts as one line of Terrafor
 
 ## What it checks
 
+This version does not yet check everything this README lists: `aws_rds_cluster`, `aws_iam_role_policy`, `aws_instance` and security-group egress are not checked at all. It also does not read every way Terraform can write a setting, such as values from variables, locals or `file()`, `dynamic` and list-form blocks, separate rule resources like `aws_security_group_rule`, a policy document, a policy's `NotPrincipal` and `NotAction` keys, or a `Condition` that applies to only one statement. On input like that, "No issues found by static analysis" means it was not checked; a fix is on the way.
+
 Resource-level rules across eight common AWS resource types:
 
 - **`aws_s3_bucket`**, public ACLs, missing versioning, missing server-side encryption, missing block-public-access
