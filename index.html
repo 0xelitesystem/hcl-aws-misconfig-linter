@@ -229,186 +229,1734 @@ resource "aws_cloudtrail" "main" {
   $('clear').addEventListener('click', () => { $('input').value = ''; $('results').innerHTML = '<div class="results-empty">Paste HCL and click Lint.</div>'; });
   $('analyze').addEventListener('click', analyze);
 
-  function parseBlocks(hcl) {
-    const blocks = [];
-    const re = /resource\s+"([^"]+)"\s+"([^"]+)"\s*\{/g;
-    let m;
-    while ((m = re.exec(hcl)) !== null) {
-      const start = m.index + m[0].length;
-      let depth = 1, i = start;
-      while (i < hcl.length && depth > 0) {
-        if (hcl[i] === '{') depth++;
-        else if (hcl[i] === '}') depth--;
-        i++;
+  // ---------- Reading HCL: strings, heredocs, comments, blocks ----------
+  // A string ends at its closing quote; quotes inside ${ } belong to the template, not the string.
+  function skipString(src, i, level) {
+    level = level || 0;
+    let j = i + 1;
+    while (j < src.length) {
+      const c = src[j];
+      if (c === '\\') { j += 2; continue; }
+      if (c === '"') return j + 1;
+      if (c === '\n') return j;
+      if ((c === '$' || c === '%') && src[j + 1] === '{') { j = skipTemplate(src, j + 2, level + 1); continue; }
+      j++;
+    }
+    return j;
+  }
+  // Templates nested past 50 levels are not real config: the rest of the text is taken as the template.
+  function skipTemplate(src, j, level) {
+    if (level > 50) return src.length;
+    let depth = 1;
+    while (j < src.length && depth > 0) {
+      const c = src[j];
+      if (c === '"') { j = skipString(src, j, level); continue; }
+      if (c === '{') depth++;
+      else if (c === '}') depth--;
+      j++;
+    }
+    return j;
+  }
+  // <<EOF or <<-EOF up to the line that holds only the marker. Returns i when there is no heredoc here.
+  function skipHeredoc(src, i) {
+    const m = /^<<-?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\r?\n/.exec(src.slice(i, i + 120));
+    if (!m) return i;
+    let j = i + m[0].length;
+    while (j < src.length) {
+      let e = src.indexOf('\n', j);
+      if (e < 0) e = src.length;
+      if (src.slice(j, e).trim() === m[1]) return e;
+      j = e + 1;
+    }
+    return src.length;
+  }
+  // Comments become spaces, so a commented-out line is never read as live config and line numbers stay put.
+  function stripComments(src) {
+    let out = '', i = 0;
+    const n = src.length;
+    while (i < n) {
+      const c = src[i], d = src[i + 1];
+      if (c === '"') { const j = skipString(src, i); out += src.slice(i, j); i = j; continue; }
+      if (c === '<' && d === '<') { const j = skipHeredoc(src, i); if (j > i) { out += src.slice(i, j); i = j; continue; } }
+      if (c === '#' || (c === '/' && d === '/')) { while (i < n && src[i] !== '\n') { out += src[i] === '\r' ? '\r' : ' '; i++; } continue; }
+      if (c === '/' && d === '*') {
+        const e = src.indexOf('*/', i + 2);
+        const end = e < 0 ? n : e + 2;
+        out += src.slice(i, end).replace(/[^\r\n]/g, ' ');
+        i = end; continue;
       }
-      blocks.push({ type: m[1], name: m[2], body: hcl.slice(start, i - 1), line: hcl.slice(0, m.index).split('\n').length });
+      out += c; i++;
+    }
+    return out;
+  }
+  // i is just past an opening bracket; returns the index of its partner (or the end of the text).
+  function matchClose(src, i, open, close) {
+    let depth = 1;
+    while (i < src.length) {
+      const c = src[i];
+      if (c === '"') { i = skipString(src, i); continue; }
+      if (c === '<' && src[i + 1] === '<') { const j = skipHeredoc(src, i); if (j > i) { i = j; continue; } }
+      if (c === open) depth++;
+      else if (c === close) { depth--; if (depth === 0) return i; }
+      i++;
+    }
+    return src.length;
+  }
+  // Nested blocks and maps blanked out, so an attribute lookup only sees this block's own lines.
+  // Results are kept for the length of one lint() run, since rules ask for the same block many times.
+  let topCache = new Map();
+  function topLevel(body) {
+    const hit = topCache.get(body);
+    if (hit !== undefined) return hit;
+    const out = topLevelOf(body);
+    topCache.set(body, out);
+    return out;
+  }
+  function topLevelOf(body) {
+    let out = '', i = 0;
+    while (i < body.length) {
+      const c = body[i];
+      if (c === '"') { const j = skipString(body, i); out += body.slice(i, j); i = j; continue; }
+      if (c === '<' && body[i + 1] === '<') { const j = skipHeredoc(body, i); if (j > i) { out += body.slice(i, j).replace(/[^\r\n]/g, ' '); i = j; continue; } }
+      if (c === '{') { const e = matchClose(body, i + 1, '{', '}'); out += '{' + body.slice(i + 1, e).replace(/[^\r\n]/g, ' ') + (e < body.length ? '}' : ''); i = e + 1; continue; }
+      out += c; i++;
+    }
+    return out;
+  }
+
+  // Top-level blocks: resource, data, variable, provider, output, module, locals, terraform. Labels may be quoted or bare,
+  // as Terraform allows. A block with no closing brace is marked `unclosed` and the blocks inside it are still read.
+  const BLOCK_WORDS = 'resource|data|variable|provider|output|module|locals|terraform';
+  function parseBlocks(src) {
+    const blocks = [];
+    const re = new RegExp('(^|\\n)[ \\t]*(' + BLOCK_WORDS + ')((?:[ \\t]+(?:"[^"\\n]*"|[A-Za-z_][\\w-]*))*)[ \\t]*\\{', 'g');
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const open = m.index + m[0].length;
+      const close = matchClose(src, open, '{', '}');
+      const labels = [...m[3].matchAll(/"([^"\n]*)"|([A-Za-z_][\w-]*)/g)].map(x => (x[1] !== undefined ? x[1] : x[2]));
+      const kind = m[2];
+      const two = kind === 'resource' || kind === 'data';
+      const unclosed = close >= src.length;
+      blocks.push({ kind, type: two ? labels[0] || '' : kind, name: two ? labels[1] || '' : labels[0] || '',
+        body: src.slice(open, close), start: open, keyAt: m.index + m[1].length, end: close, unclosed });
+      re.lastIndex = unclosed ? open : Math.max(close, open);
     }
     return blocks;
   }
+  // Lines that start with a block word but did not parse as a block (a brace on the next line, odd labels). Offsets.
+  function unparsedBlockLines(src, blocks) {
+    const at = new Set(blocks.map(b => b.keyAt));
+    const inside = pos => blocks.some(b => !b.unclosed && pos > b.keyAt && pos < b.end);
+    const out = [];
+    const re = new RegExp('(^|\\n)[ \\t]*(' + BLOCK_WORDS + ')\\b(?![ \\t]*[=.])', 'g');
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const lineStart = m.index + m[1].length;
+      if (!at.has(lineStart) && !inside(lineStart)) out.push(lineStart);
+    }
+    return out;
+  }
+  // Direct child blocks named `name` (ingress, egress, statement, root_block_device ...).
+  function subBlocks(b, name) {
+    const out = [];
+    const top = topLevel(b.body);
+    const re = new RegExp('(^|\\n)[ \\t]*' + name + '[ \\t]*\\{', 'g');
+    let m;
+    while ((m = re.exec(top)) !== null) {
+      const open = m.index + m[0].length;
+      const close = matchClose(b.body, open, '{', '}');
+      out.push({ body: b.body.slice(open, close), start: b.start + open, keyAt: b.start + m.index + m[1].length });
+      re.lastIndex = close;
+    }
+    return out;
+  }
+  // Keys read by a rule that are set more than once in one block, as offset -> key. Terraform refuses such a file and
+  // only the first value is read, so lint() names each one as not checked. Reset by every lint() run.
+  let dupKeys = new Map();
+  // Returns { at, value } where `at` is the value's offset in the block body, or null when the key is not set.
+  function attrAt(b, key) {
+    const top = topLevel(b.body);
+    // The match stops at "=": a heredoc marker is blank in `top`, so blanks after "=" are skipped in the real body.
+    const re = new RegExp('(^|\\n)[ \\t]*"?' + key + '"?[ \\t]*=', 'g');
+    const m = re.exec(top);
+    if (!m) return null;
+    const again = re.exec(top);
+    if (again && b.start !== undefined) dupKeys.set(b.start + again.index + again[1].length, key);
+    const body = b.body;
+    let at = m.index + m[0].length;
+    while (body[at] === ' ' || body[at] === '\t') at++;
+    const val = v => ({ at, value: v });
+    if (body[at] === '[') return val(body.slice(at, matchClose(body, at + 1, '[', ']') + 1));
+    if (body[at] === '{') return val(body.slice(at, matchClose(body, at + 1, '{', '}') + 1));
+    if (body[at] === '<' && body[at + 1] === '<') { const e = skipHeredoc(body, at); if (e > at) return val(body.slice(at, e)); }
+    if (body[at] === '"') return val(body.slice(at, skipString(body, at)));
+    // A function call such as jsonencode({ ... }) runs to its closing parenthesis, across lines.
+    const call = /^[A-Za-z_][\w.]*\(/.exec(body.slice(at, at + 80));
+    if (call) return val(body.slice(at, matchClose(body, at + call[0].length, '(', ')') + 1));
+    let e = body.indexOf('\n', at);
+    if (e < 0) e = body.length;
+    return val(body.slice(at, e).trim());
+  }
+  // Raw value of a top-level attribute: a whole list, a whole heredoc, or the rest of the line.
+  function attr(b, key) { const a = attrAt(b, key); return a === null ? null : a.value; }
+  function has(b, key) { return attr(b, key) !== null; }
+  // A boolean as Terraform reads it: the bare words true and false, or the strings "true", "false", "1" and "0".
+  // null when the key is not set; 'expr' for anything else (a variable, a reference, a ternary, a function call).
+  function boolOf(v) {
+    if (v === null) return null;
+    const s = v.trim();
+    if (s === 'true' || s === '"true"' || s === '"1"') return true;
+    if (s === 'false' || s === '"false"' || s === '"0"') return false;
+    return 'expr';
+  }
+  // Every finding for a check that could not be read ends its title with this; lint() gathers them in one gate.
+  const UNREAD_TITLE = /\s*not read \(not checked\)$|\s*\(not checked\)$/;
+  // A risky boolean set by an expression: say it was not read, never clean and never on or off.
+  function boolUnread(key, sev, risk) {
+    return { sev, title: key + ' not read (not checked)', detail: key + ' is set by a variable or expression, so this linter cannot tell whether ' + risk + '.', fix: 'Check what ' + key + ' resolves to in every environment, or set it as a literal true or false.' };
+  }
+  // The text of a plain string literal; null when it is not one (a reference, a template, a function call).
+  function lit(v) {
+    if (v === null || v[0] !== '"') return null;
+    const inner = v.replace(/^"/, '').replace(/"\s*$/, '');
+    if (/\$\{|%\{/.test(inner)) return null;
+    return inner;
+  }
+  function num(v) {
+    if (v === null) return null;
+    const m = /^"?(-?\d+)"?\s*$/.exec(v.trim());
+    return m ? parseInt(m[1], 10) : null;
+  }
+  // The text of a plain string literal with its escapes read the way Terraform reads them (\" \\ \n \r \t \uXXXX
+  // \UXXXXXXXX, $${ and %%{). null when it is not one whole literal, holds a template, or has an unknown escape.
+  function unescapeString(v) {
+    if (v === null || v[0] !== '"') return null;
+    const end = skipString(v, 0);
+    if (end !== v.length || end < 2 || v[end - 1] !== '"') return null;
+    const ESC = { n: '\n', r: '\r', t: '\t', '"': '"', '\\': '\\' };
+    let out = '';
+    for (let i = 1; i < end - 1; i++) {
+      const c = v[i];
+      if (c === '\\') {
+        const n = v[i + 1];
+        if (ESC[n] !== undefined) { out += ESC[n]; i++; continue; }
+        const len = n === 'u' ? 4 : n === 'U' ? 8 : 0;
+        const hex = len ? v.slice(i + 2, i + 2 + len) : '';
+        if (!len || !new RegExp('^[0-9A-Fa-f]{' + len + '}$').test(hex)) return null;
+        const cp = parseInt(hex, 16);
+        if (cp > 0x10FFFF) return null;
+        out += String.fromCodePoint(cp); i += 1 + len; continue;
+      }
+      if ((c === '$' || c === '%') && v[i + 1] === c && v[i + 2] === '{') { out += c + '{'; i += 2; continue; }
+      if ((c === '$' || c === '%') && v[i + 1] === '{') return null;
+      out += c;
+    }
+    return out;
+  }
+  function strings(v) { return v === null ? [] : [...v.matchAll(/"((?:[^"\\\n]|\\.)*)"/g)].map(x => x[1]); }
+  // Is v a list (or a string) made only of plain string literals? A reference, a function or a template is not.
+  function allLiteral(v) {
+    if (v === null) return true;
+    if (v[0] === '"') return lit(v) !== null;
+    if (v[0] !== '[') return false;
+    if (strings(v).some(s => /\$\{|%\{/.test(s))) return false;
+    return /^[\s,]*$/.test(v.slice(1, -1).replace(/"((?:[^"\\\n]|\\.)*)"/g, ''));
+  }
+  // The elements of a list's inner text, split at top-level commas (commas inside strings and brackets stay put).
+  function splitList(s) {
+    const out = [];
+    let cur = '', i = 0, depth = 0;
+    while (i < s.length) {
+      const c = s[i];
+      if (c === '"') { const j = Math.max(skipString(s, i), i + 1); cur += s.slice(i, j); i = j; continue; }
+      if (c === '[' || c === '(' || c === '{') depth++;
+      else if (c === ']' || c === ')' || c === '}') depth--;
+      if (c === ',' && depth === 0) { out.push(cur); cur = ''; } else cur += c;
+      i++;
+    }
+    out.push(cur);
+    return out;
+  }
+  // The literal text of a string with its ${ } and %{ } templates taken out.
+  function outsideTemplates(inner) {
+    let out = '', i = 0;
+    while (i < inner.length) {
+      const c = inner[i];
+      if ((c === '$' || c === '%') && inner[i + 1] === c && inner[i + 2] === '{') { out += c + '{'; i += 3; continue; }
+      if ((c === '$' || c === '%') && inner[i + 1] === '{') { i = skipTemplate(inner, i + 2, 1); continue; }
+      out += c; i++;
+    }
+    return out;
+  }
+  // Can this value (a string or a list) be the bare wildcard "*" once Terraform resolves it? 'star' when a literal "*"
+  // is there, 'unread' when an element set by a variable, reference or template could resolve to it, null when none can.
+  // A string with literal text beside its template ("arn:aws:iam::${var.a}:root") can never be just "*"; nor can the
+  // arn attribute of a resource or data source.
+  // With `who` (the value names principals), an ARN whose account field holds a "*" ("arn:aws:iam::*:root") is any AWS
+  // account, so it counts as "*"; a "*" anywhere else in a literal principal ("...:role/*") is 'unread' (not checked),
+  // (An account field set by a template keeps the earlier rule: literal text beside it means it is not "*" alone.)
+  function principalWild(inner) {
+    const tpl = /\$\{|%\{/.test(inner);
+    if (/^arn:/i.test(inner)) {
+      const acct = outsideTemplates(inner).split(':')[4];
+      if (acct !== undefined && /[*?]/.test(acct)) return 'star';
+    } else if (!tpl && /^[\d*]+$/.test(inner) && inner.includes('*')) return 'star';
+    if (/[*?]/.test(outsideTemplates(inner))) return 'unread';
+    return null;
+  }
+  function wildcardOf(v, who) {
+    if (v === null) return null;
+    v = v.trim();
+    let items = [v];
+    if (v[0] === '[') { const e = matchClose(v, 1, '[', ']'); items = splitList(v.slice(1, e)); }
+    let unread = false;
+    for (const it of items) {
+      const s = it.trim();
+      if (!s) continue;
+      if (s[0] === '"') {
+        let inner = s.slice(1, s.length > 1 && s[s.length - 1] === '"' ? -1 : s.length);
+        // Escapes such as * are read the way Terraform (and JSON) reads them; one this linter does not know is not read.
+        if (inner.includes('\\') && !/\$\{|%\{/.test(inner)) {
+          const d = unescapeString('"' + inner + '"');
+          if (d === null) { unread = true; continue; }
+          inner = d;
+        }
+        if (inner === '*') return 'star';
+        if (who) {
+          const pw = principalWild(inner);
+          if (pw === 'star') return 'star';
+          if (pw === 'unread') { unread = true; continue; }
+        }
+        if (!/\$\{|%\{/.test(inner) || /^\$\{\s*(data\.)?aws_\w+\.[\w-]+\.arn\s*\}$/.test(inner)) continue;
+        if (/^\**$/.test(outsideTemplates(inner).trim())) unread = true;
+        continue;
+      }
+      if (/^(data\.)?aws_\w+\.[\w-]+\.arn$/.test(s) || /^(-?\d+|true|false|null)$/.test(s)) continue;
+      unread = true;
+    }
+    return unread ? 'unread' : null;
+  }
+  // A policy statement's effect: 'Allow' (also when unset), 'Deny', or 'expr' when set by a variable or expression.
+  function effectOf(v) {
+    if (v === null) return 'Allow';
+    const s = lit(v.trim());
+    return s === 'Allow' || s === 'Deny' ? s : 'expr';
+  }
+  // Severities, and one step down for a finding that could not be read but would hide a finding of that severity.
+  const RANK = { low: 1, med: 2, high: 3, crit: 4 };
+  const STEP = { crit: 'high', high: 'med', med: 'low', low: 'low' };
+  const worst = sevs => sevs.reduce((a, s) => (RANK[s] > RANK[a] ? s : a), 'low');
+  // Does a dynamic block surely make at least one block? Only when for_each is a literal list with an element.
+  function forEachSure(d) {
+    const v = attr({ body: d.body, start: d.start }, 'for_each');
+    return v !== null && v[0] === '[' && allLiteral(v) && strings(v).length > 0;
+  }
 
+  // ---------- Secrets ----------
+  const STRONG = [
+    { re: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/, kind: 'AWS access key ID' },
+    { re: /-{5}BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-{5}/, kind: 'private key' },
+    { re: /\bsk_(?:live|test)_[A-Za-z0-9]{20,}/, kind: 'Stripe secret key' },
+    { re: /\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{40,}/, kind: 'GitHub token' },
+    { re: /\bxox[baprs]-[A-Za-z0-9-]{10,}/, kind: 'Slack token' }
+  ];
+  const SECRET_NAME = /password|passwd|secret|token|api_?key|private_?key|access_?key|credential/i;
+  function strongKind(v) { const hit = STRONG.find(s => s.re.test(v)); return hit ? hit.kind : null; }
+  function entropy(s) {
+    const f = {};
+    for (const c of s) f[c] = (f[c] || 0) + 1;
+    let e = 0;
+    for (const k in f) { const p = f[k] / s.length; e -= p * Math.log2(p); }
+    return e;
+  }
+  function highEntropy(v) {
+    return v.length >= 20 && !/\s/.test(v) && /[A-Za-z]/.test(v) && /\d/.test(v) && entropy(v) >= 4;
+  }
   function looksLikeSecret(val) {
     const v = String(val).replace(/^["']|["']$/g, '');
     if (v.length < 8) return false;
     if (/^\$\{.*\}$/.test(v) || /^var\./.test(v) || /^data\./.test(v) || /^local\./.test(v) || /^aws_/.test(v)) return false;
-    return /AKIA[A-Z0-9]{16}/.test(v) ||
-           /^sk_(live|test)_[A-Za-z0-9]{20,}/.test(v) ||
-           /^xox[baprs]-[A-Za-z0-9-]{10,}/.test(v) ||
-           /^ghp_[A-Za-z0-9]{30,}/.test(v) ||
-           /^[A-Za-z0-9+/]{40,}={0,2}$/.test(v) ||
+    return strongKind(v) !== null || /^[A-Za-z0-9+/]{40,}={0,2}$/.test(v) ||
            /password|secret|token|apikey|api_key/i.test(v) && v.length >= 12;
   }
 
+  // ---------- Network rules ----------
+  const SENSITIVE = [22, 23, 445, 1433, 3306, 3389, 5432, 5984, 6379, 9200, 11211, 27017];
+  function portName(p) {
+    return ({ 22: 'SSH', 23: 'Telnet', 445: 'SMB', 1433: 'MSSQL', 3306: 'MySQL', 3389: 'RDP', 5432: 'PostgreSQL', 5984: 'CouchDB',
+      6379: 'Redis', 9200: 'Elasticsearch', 11211: 'Memcached', 27017: 'MongoDB' })[p] || 'service';
+  }
+  const WORLD = c => c === '0.0.0.0/0' || c === '::/0';
+  // One rule, from any of the three ways Terraform writes it.
+  function ruleFindings(r) {
+    const proto = String(r.proto === null ? '' : r.proto).toLowerCase();
+    const allProto = proto === '-1' || proto === 'all';
+    const icmp = proto === 'icmp' || proto === 'icmpv6' || proto === '1' || proto === '58';
+    const allPorts = allProto || (r.from === 0 && r.to === 65535);
+    const at = { line: r.line };
+    if (!r.cidrs.some(WORLD)) {
+      // The source or destination is set by a variable, reference or expression: say it was not read, never clean.
+      if (!r.unread) return [];
+      if (r.dir === 'egress') {
+        return allPorts ? [Object.assign({ sev: 'med', title: 'Egress destination not read (not checked)', detail: 'Egress on every port goes to a CIDR set by a variable or expression, so this linter cannot tell whether it is 0.0.0.0/0.', fix: 'Check what the CIDR resolves to; limit egress to the ports and destinations the workload needs.' }, at)] : [];
+      }
+      const lo = r.from === null || r.to === null ? null : Math.min(r.from, r.to), hi = lo === null ? null : Math.max(r.from, r.to);
+      const risky = allPorts || lo === null || SENSITIVE.some(p => p >= lo && p <= hi);
+      const which = allPorts ? 'every port' : lo === null ? 'a port that is not a literal' : lo === hi ? 'port ' + lo : 'ports ' + lo + ' to ' + hi;
+      return [Object.assign({ sev: risky ? 'high' : 'med', title: 'Source CIDR not read (not checked)', detail: 'Ingress on ' + which + ' comes from a CIDR set by a variable, reference or expression, so this linter cannot tell whether it is open to 0.0.0.0/0.', fix: 'Check what the CIDR resolves to in every environment, and restrict it to known ranges.' }, at)];
+    }
+    if (r.dir === 'egress') {
+      if (!allPorts) return [];
+      return [Object.assign({ sev: 'med', title: 'Egress to 0.0.0.0/0 on all ports', detail: 'Outbound traffic is allowed to anywhere on every port, which leaves an easy path out for stolen data.', fix: 'Limit egress to the ports and destinations the workload needs (for example 443 to known ranges or VPC endpoints).' }, at)];
+    }
+    if (allPorts) {
+      return [Object.assign({ sev: 'crit', title: 'All ports open to 0.0.0.0/0', detail: 'Ingress rule allows every port' + (allProto ? ' and protocol' : '') + ' from anywhere.', fix: 'Specify exact ports and restrict the source CIDR.' }, at)];
+    }
+    if (icmp) {
+      return [Object.assign({ sev: 'low', title: 'ICMP open to 0.0.0.0/0', detail: 'Anyone can ping or probe the host.', fix: 'Restrict ICMP to the networks that need it.' }, at)];
+    }
+    if (r.from === null || r.to === null) {
+      return [Object.assign({ sev: 'high', title: 'Port open to 0.0.0.0/0 (port not a literal)', detail: 'The port is set by a variable or expression, so this linter cannot tell which port is exposed to the world.', fix: 'Check what the port resolves to and restrict the source CIDR.' }, at)];
+    }
+    const lo = Math.min(r.from, r.to), hi = Math.max(r.from, r.to);
+    const range = lo === hi ? 'Port ' + lo : 'Ports ' + lo + ' to ' + hi;
+    const hit = SENSITIVE.filter(p => p >= lo && p <= hi);
+    if (hit.length) {
+      return [Object.assign({ sev: 'crit', title: 'Sensitive port open to 0.0.0.0/0', detail: lo === hi ? 'Port ' + lo + ' (' + portName(lo) + ') open to the world.' : range + ' open to the world, including ' + hit.map(p => p + ' (' + portName(p) + ')').join(', ') + '.', fix: 'Restrict the source CIDR to specific IPs. Use SSM Session Manager or a bastion for SSH/RDP.' }, at)];
+    }
+    return [Object.assign({ sev: 'high', title: (lo === hi ? 'Port' : 'Port range') + ' open to 0.0.0.0/0', detail: range + ' open to the world.', fix: 'Restrict the source CIDR. If public exposure is intentional, document and confirm.' }, at)];
+  }
+  function protoOf(v) { const s = lit(v); return s !== null ? s : (v === null ? null : v.replace(/"/g, '')); }
+
+  // ---------- Helpers shared by rules ----------
+  // Does block `o` point at bucket `b`? Its bucket attribute must name exactly this resource (aws_s3_bucket.<name>.id or
+  // .bucket, also inside "${ }") or the same literal bucket name. 'expr' when the bucket is set by a variable or other
+  // expression, or this bucket's own name is not a literal, so it may or may not be this bucket.
+  function bucketTarget(o) {
+    if (o.target !== undefined) return o.target;
+    const v = attr(o, 'bucket');
+    let t = null;
+    if (v !== null) {
+      let s = v.trim();
+      const wrapped = /^"\$\{\s*([^}]*?)\s*\}"$/.exec(s);
+      if (wrapped) s = wrapped[1];
+      const ref = /^aws_s3_bucket\.([\w-]+)(?:\[[^\]]*\])?\.(?:id|bucket)$/.exec(s);
+      t = ref ? { ref: ref[1] } : lit(v) !== null ? { lit: lit(v) } : { expr: true };
+    }
+    o.target = t;
+    return t;
+  }
+  function pointsAt(o, b) {
+    const t = bucketTarget(o);
+    if (t === null) return false;
+    if (t.ref !== undefined) return t.ref === b.name;
+    if (t.expr) return 'expr';
+    const own = bucketTarget(b);
+    if (own === null || own.ref !== undefined) return false;
+    return own.lit === undefined ? 'expr' : own.lit === t.lit;
+  }
+  // A companion resource whose bucket is not read: it may or may not apply to this bucket.
+  const TARGET_UNREAD = (type, sev, risk) => ({ sev, title: type + ' bucket not read (not checked)', detail: 'A ' + type + ' takes its bucket from a variable or expression, so this linter cannot tell whether it applies to this bucket (' + risk + ').', fix: 'Point it at the bucket by reference (aws_s3_bucket.<name>.id), or check what the value resolves to.' });
+  const COMPANIONS = ['aws_s3_bucket_public_access_block', 'aws_s3_bucket_server_side_encryption_configuration', 'aws_s3_bucket_versioning', 'aws_s3_bucket_acl'];
+  const PAB_FLAGS = ['block_public_acls', 'block_public_policy', 'ignore_public_acls', 'restrict_public_buckets'];
+  const PUBLIC_ACL = /^(public-read|public-read-write|authenticated-read)$/;
+  // The four flags of a public access block (a bucket's, or the account's): off when false or unset, not read when set
+  // by an expression.
+  function pabFindings(pab, ctx) {
+    const f = [];
+    const flag = k => boolOf(attr(pab, k));
+    const off = PAB_FLAGS.filter(k => flag(k) !== true && flag(k) !== 'expr');
+    const unread = PAB_FLAGS.filter(k => flag(k) === 'expr');
+    if (off.length) {
+      f.push({ sev: 'high', title: 'Public access block has flags off', detail: pab.type + '.' + pab.name + ' does not set ' + off.join(', ') + ' to true, so that part of public access is not blocked.', fix: 'Set all four flags = true.', line: ctx.lineAt(pab.keyAt) });
+    }
+    if (unread.length) {
+      f.push(Object.assign(boolUnread(unread.join(', '), 'high', 'that part of public access is blocked'), { line: ctx.lineAt(pab.keyAt) }));
+    }
+    return f;
+  }
+  // An aws_s3_bucket_versioning resource: true when versioning_configuration sets status = "Enabled", false for any
+  // other literal ("Suspended", "Disabled"), 'expr' when the status (or the block) is not read.
+  function versioningOn(o) {
+    const vc = subBlocks(o, 'versioning_configuration');
+    if (!vc.length) return 'expr';
+    const s = attr({ body: vc[0].body, start: vc[0].start }, 'status');
+    return s === null || lit(s) === null ? 'expr' : lit(s) === 'Enabled';
+  }
+  const VERSIONING_OFF = o => ({ sev: 'med', title: 'Bucket versioning suspended or disabled', detail: 'aws_s3_bucket_versioning.' + o.name + ' does not set status = "Enabled", so deleted or overwritten objects cannot be recovered.', fix: 'Set versioning_configuration { status = "Enabled" }.' });
+  // A companion resource whose bucket is not in the paste: judged on its own literals (a public ACL, public access
+  // block flags, versioning status), and the checks that need the bucket are named as not checked.
+  function loneCompanion(b, ctx) {
+    const f = [];
+    const t = bucketTarget(b);
+    const which = t === null ? 'no bucket' : t.ref !== undefined ? 'aws_s3_bucket.' + t.ref : t.lit !== undefined ? 'bucket "' + t.lit + '"' : 'a bucket set by a variable or expression';
+    if (b.type === 'aws_s3_bucket_acl') {
+      const v = attr(b, 'acl');
+      if (v !== null && lit(v) === null) {
+        f.push({ sev: 'high', title: 'acl not read (not checked)', detail: 'The ACL is set by a variable or expression, so this linter cannot tell whether it is public-read or public-read-write.', fix: 'Check what acl resolves to in every environment, or set it as a literal such as "private".' });
+      } else if (v !== null && PUBLIC_ACL.test(lit(v))) {
+        f.push({ sev: 'high', title: 'Public S3 bucket ACL', detail: 'acl = "' + lit(v) + '" grants read (or write) to AllUsers / AuthenticatedUsers on ' + which + '.', fix: 'Set acl = "private" and use bucket policies + aws_s3_bucket_public_access_block.' });
+      }
+    } else if (b.type === 'aws_s3_bucket_public_access_block') {
+      f.push(...pabFindings(b, ctx));
+    } else if (b.type === 'aws_s3_bucket_versioning') {
+      const on = versioningOn(b);
+      if (on === 'expr') f.push(boolUnread('versioning enabled', 'med', 'versioning is on'));
+      else if (on === false) f.push(VERSIONING_OFF(b));
+    }
+    f.push(NO_BUCKET(b, which));
+    return f;
+  }
+  const DEFAULT_USERS = ['admin', 'administrator', 'root', 'postgres', 'master', 'sa', 'user', 'mysql'];
+  // For each offset, the start of the innermost object literal holding it (-1 for none). One forward pass that skips
+  // strings, so a brace inside a quoted value never moves an object's border. The last text's map is kept for reuse.
+  let ownerText = null, ownerMap = null;
+  function owners(text) {
+    if (text === ownerText) return ownerMap;
+    const map = new Int32Array(text.length);
+    const stack = [];
+    let i = 0;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === '"') {
+        const j = Math.max(skipString(text, i), i + 1);
+        map.fill(stack.length ? stack[stack.length - 1] : -1, i, Math.min(j, text.length));
+        i = j; continue;
+      }
+      if (c === '{') stack.push(i);
+      else if (c === '}' && stack.length) { map[i] = stack.length > 1 ? stack[stack.length - 2] : -1; stack.pop(); i++; continue; }
+      map[i] = stack.length ? stack[stack.length - 1] : -1;
+      i++;
+    }
+    ownerText = text; ownerMap = map;
+    return map;
+  }
+  // Start of the innermost object literal holding `pos`, or -1.
+  function objectStart(text, pos) {
+    if (pos < 0 || !text.length) return -1;
+    return owners(text)[Math.min(pos, text.length - 1)];
+  }
+  // The policy statement around `pos`: walk out through maps such as Principal = { AWS = ... } to the object with Effect or Action.
+  function enclosingObject(text, pos) {
+    let s = objectStart(text, pos);
+    while (s >= 0) {
+      const obj = text.slice(s, matchClose(text, s + 1, '{', '}') + 1);
+      if (/"?(Effect|Action|NotAction|Sid)"?\s*[=:]/.test(obj) || s === 0) return obj;
+      const up = objectStart(text, s - 1);
+      if (up < 0) return obj;
+      s = up;
+    }
+    return text;
+  }
+  // Commas between the attributes of a one-line object become line breaks (same length), so attr() can read them.
+  function commasToLines(s) {
+    let out = '', i = 0, depth = 0;
+    while (i < s.length) {
+      const c = s[i];
+      if (c === '"') { const j = Math.max(skipString(s, i), i + 1); out += s.slice(i, j); i = j; continue; }
+      if (c === '[' || c === '(' || c === '{') depth++;
+      else if (c === ']' || c === ')' || c === '}') depth--;
+      out += c === ',' && depth === 0 ? '\n' : c;
+      i++;
+    }
+    return out;
+  }
+  // Every ingress or egress rule of a security group, however it is written: plain blocks, dynamic blocks (their
+  // content block) and the list form `ingress = [{ ... }]`. Rules set by a variable or expression go in `unread`.
+  function ruleBlocks(b, dir) {
+    const rules = subBlocks(b, dir);
+    const unread = [];
+    subBlocks(b, 'dynamic[ \\t]+"' + dir + '"').forEach(d => {
+      const content = subBlocks(d, 'content');
+      if (content.length) content.forEach(c => rules.push({ body: c.body, start: c.start, keyAt: d.keyAt }));
+      else unread.push(d.keyAt);
+    });
+    const a = attrAt(b, dir);
+    if (a !== null) {
+      const list = a.value;
+      let rest = '', i = 1;
+      if (list[0] === '[') {
+        while (i < list.length - 1) {
+          const c = list[i];
+          if (c === '"') { const j = Math.max(skipString(list, i), i + 1); rest += list.slice(i, j); i = j; continue; }
+          if (c === '{') {
+            const e = matchClose(list, i + 1, '{', '}');
+            rules.push({ body: commasToLines(list.slice(i + 1, e)), start: b.start + a.at + i + 1, keyAt: b.start + a.at + i });
+            i = e + 1; continue;
+          }
+          rest += c; i++;
+        }
+      }
+      if (list[0] !== '[' || !/^[\s,]*$/.test(rest)) unread.push(b.start + a.at);
+    }
+    return { rules, unread };
+  }
+  // Cidr list attributes of one rule: the literal CIDRs, and whether any value is not a plain literal.
+  function cidrsOf(sb, keys) {
+    const vals = keys.map(k => attr(sb, k));
+    return { cidrs: [].concat(...vals.map(v => v !== null && v[0] === '"' ? [lit(v)].filter(x => x !== null) : strings(v))), unread: vals.some(v => !allLiteral(v)) };
+  }
+  // A statement's condition: true when it has one written as literals (test, variable and a non-empty values list),
+  // 'expr' when its conditions are set by a variable or expression (or only dynamic blocks that may make none), false
+  // when it has none.
+  function condOf(sb) {
+    const literal = c => { const cb = { body: c.body, start: c.start }; const vals = attr(cb, 'values');
+      return lit(attr(cb, 'test')) !== null && lit(attr(cb, 'variable')) !== null && vals !== null && vals[0] === '[' && allLiteral(vals) && strings(vals).length > 0; };
+    const plain = subBlocks(sb, 'condition');
+    if (plain.some(literal)) return true;
+    const dyn = subBlocks(sb, 'dynamic[ \\t]+"condition"');
+    if (dyn.some(d => forEachSure(d) && subBlocks(d, 'content').some(literal))) return true;
+    return plain.length || dyn.length ? 'expr' : false;
+  }
+  // The Condition of a statement in policy text (JSON, heredoc or jsonencode): true when it is a map of literals with at
+  // least one value, false when there is none or it is empty ({} or operators with nothing in them), 'expr' otherwise.
+  function textCond(stmt) {
+    const m = /(^|[^A-Za-z])"?Condition"?\s*[=:]\s*/.exec(stmt);
+    if (!m) return false;
+    const at = m.index + m[0].length;
+    if (stmt[at] !== '{') return 'expr';
+    const body = stmt.slice(at + 1, matchClose(stmt, at + 1, '{', '}'));
+    let rest = '', i = 0;
+    while (i < body.length) {
+      if (body[i] === '"') {
+        const j = Math.max(skipString(body, i), i + 1);
+        if (lit(body.slice(i, j)) === null) return 'expr';
+        rest += 'S'; i = j; continue;
+      }
+      rest += body[i]; i++;
+    }
+    if (/[.()$%?<>!&|+*\/]/.test(rest)) return 'expr';
+    return /[=:]\s*(S|true|false|-?\d|\[\s*(S|true|false|-?\d))/.test(rest) ? true : false;
+  }
+  // ---------- Who a condition limits (one place: the keys, the operators, the values) ----------
+  // Condition keys that, with a literal value, limit WHO a Principal "*" statement lets in. Compared in lower case.
+  // aws:VpcSourceIp counts only beside a literal aws:SourceVpc or aws:SourceVpce limit (private addresses repeat in
+  // every account's VPC). Keys that name a service, a region or transport (aws:PrincipalServiceName, kms:ViaService,
+  // aws:RequestedRegion, aws:SecureTransport) and sts:ExternalId (not a secret) do not limit who.
+  const LIMIT_KEYS = ['aws:PrincipalOrgID', 'aws:PrincipalOrgPaths', 'aws:PrincipalAccount', 'aws:PrincipalArn', 'aws:userid',
+    'aws:SourceArn', 'aws:SourceAccount', 'aws:SourceOrgID', 'aws:SourceOrgPaths', 'aws:SourceVpce', 'aws:SourceVpc', 'aws:SourceIp',
+    'aws:VpcSourceIp', 'kms:CallerAccount'].map(k => k.toLowerCase());
+  const IP_KEYS = ['aws:sourceip', 'aws:vpcsourceip'];
+  const VPC_KEYS = ['aws:sourcevpc', 'aws:sourcevpce'];
+  // Operators that narrow. ...IfExists, ForAllValues:, negated operators, Null and Bool never do.
+  const NARROW_OPS = ['StringEquals', 'StringEqualsIgnoreCase', 'StringLike', 'ArnEquals', 'ArnLike', 'IpAddress',
+    'ForAnyValue:StringEquals', 'ForAnyValue:StringLike'].map(k => k.toLowerCase());
+  // A value that can match more than itself: a "*" or "?" (the StringLike / ArnLike wildcards, read as wildcards under
+  // every operator: the safe rule) or an AWS policy variable "${...}" that AWS fills in per request. Such a value is
+  // never a limit. The one place this is decided.
+  function holdsWildcard(v) { return /[*?]|\$\{/.test(v); }
+  // An IP or CIDR narrow enough to limit who: IPv4 /8 or longer, IPv6 /32 or longer (a bare address is one host).
+  // An IPv4-mapped IPv6 range (::ffff:a.b.c.d/p) is read as IPv4 /(p-96), so it must be /104 or longer.
+  function cidrNarrow(s) {
+    let m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\/(\d{1,2}))?$/.exec(s);
+    if (m) return m.slice(1, 5).every(x => +x <= 255) && (m[5] === undefined || (+m[5] >= 8 && +m[5] <= 32));
+    m = /^([0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*)(?:\/(\d{1,3}))?$/.exec(s);
+    if (m) return m[2] === undefined || (+m[2] >= (/^::ffff:/i.test(m[1]) ? 104 : 32) && +m[2] <= 128);
+    return false;
+  }
+  // The literal string values of a condition value: a string, a number or a list of them. null when any is not a literal.
+  function condValues(raw) {
+    raw = raw.trim();
+    const one = s => {
+      s = s.trim();
+      if (/^-?\d+(\.\d+)?$/.test(s) || s === 'true' || s === 'false') return s;
+      return s[0] === '"' ? unescapeString(s) : null;
+    };
+    if (raw[0] !== '[') { const v = one(raw); return v === null ? null : [v]; }
+    const e = matchClose(raw, 1, '[', ']');
+    if (e !== raw.length - 1) return null;
+    const out = splitList(raw.slice(1, e)).filter(s => s.trim()).map(one);
+    return out.some(v => v === null) ? null : out;
+  }
+  // The value after a key in object text, up to a top-level comma, newline or closing brace.
+  function readValue(text, i) {
+    let j = i, depth = 0;
+    while (j < text.length) {
+      const c = text[j];
+      if (c === '"') { j = Math.max(skipString(text, j), j + 1); continue; }
+      if (c === '[' || c === '(' || c === '{') depth++;
+      else if (c === ']' || c === ')' || c === '}') { if (depth === 0) break; depth--; }
+      else if (depth === 0 && (c === ',' || c === '\n')) break;
+      j++;
+    }
+    return [text.slice(i, j).trim(), j];
+  }
+  // The entries of an object literal's text ("{ k = v, "k2": v2 }"): [{ key, raw }], key null when it is not a literal.
+  // null when the text is not an object this linter can read.
+  function objEntries(text) {
+    text = text.trim();
+    if (text[0] !== '{' || matchClose(text, 1, '{', '}') !== text.length - 1) return null;
+    const body = text.slice(1, -1), out = [];
+    let i = 0;
+    while (i < body.length) {
+      while (i < body.length && /[\s,]/.test(body[i])) i++;
+      if (i >= body.length) break;
+      let key = null;
+      if (body[i] === '"') { const j = skipString(body, i); key = unescapeString(body.slice(i, j)); i = j; }
+      else if (body[i] === '(') { i = matchClose(body, i + 1, '(', ')') + 1; }
+      else { const m = /^[A-Za-z_][\w-]*/.exec(body.slice(i)); if (!m) return null; key = m[0]; i += m[0].length; }
+      while (body[i] === ' ' || body[i] === '\t') i++;
+      if (body[i] !== '=' && body[i] !== ':') return null;
+      i++;
+      while (body[i] === ' ' || body[i] === '\t') i++;
+      const [raw, j] = readValue(body, i);
+      if (!raw) return null;
+      out.push({ key, raw });
+      i = j;
+    }
+    return out;
+  }
+  // A statement's Condition in policy text as entries [{ op, key, values }] (op or key null when not a literal, values
+  // null when not literals). null when it has no Condition; { unread: true } when it is not a map this linter can read.
+  function textCondEntries(stmt) {
+    const m = /(^|[^A-Za-z])"?Condition"?\s*[=:]\s*/.exec(stmt);
+    if (!m) return null;
+    const at = m.index + m[0].length;
+    if (stmt[at] !== '{') return { unread: true, entries: [] };
+    const ops = objEntries(stmt.slice(at, matchClose(stmt, at + 1, '{', '}') + 1));
+    if (ops === null) return { unread: true, entries: [] };
+    const entries = [];
+    let unread = false;
+    ops.forEach(o => {
+      if (o.raw[0] !== '{') { unread = true; return; }
+      const keys = objEntries(o.raw);
+      if (keys === null) { unread = true; return; }
+      keys.forEach(k => entries.push({ op: o.key, key: k.key, values: condValues(k.raw) }));
+    });
+    return { unread, entries };
+  }
+  // The condition blocks of a policy document statement as the same entries. Dynamic condition blocks are read only
+  // when their for_each surely makes a block and their content is written out.
+  function docCondEntries(sb) {
+    const entries = [];
+    let unread = false;
+    const one = c => {
+      const cb = { body: c.body, start: c.start };
+      const vals = attr(cb, 'values');
+      if (vals === null) { unread = true; return; }
+      entries.push({ op: lit(attr(cb, 'test')), key: lit(attr(cb, 'variable')), values: condValues(vals) });
+    };
+    const plain = subBlocks(sb, 'condition');
+    plain.forEach(one);
+    const dyn = subBlocks(sb, 'dynamic[ \\t]+"condition"');
+    dyn.forEach(d => { const content = subBlocks(d, 'content'); if (forEachSure(d) && content.length) content.forEach(one); else unread = true; });
+    if (!plain.length && !dyn.length) return null;
+    return { unread, entries };
+  }
+  // One entry judged with `ok` (does this key and value limit who?): 'limit', 'bad' (a value is empty, "*", holds a "*"
+  // or is too wide), 'unread' (op, key or a value not a literal) or 'none' (it does not limit who).
+  function entryState(en, keyOk, valueOk) {
+    if (en.op === null || en.key === null) return 'unread';
+    if (!NARROW_OPS.includes(en.op.toLowerCase()) || !keyOk(en.key.toLowerCase())) return 'none';
+    if (en.values === null) return 'unread';
+    if (!en.values.length) return 'none';
+    const vs = en.values.map(v => valueOk(en.key.toLowerCase(), v));
+    return vs.includes(false) ? 'bad' : vs.includes('unread') ? 'unread' : 'limit';
+  }
+  // Does a condition limit who Principal "*" lets in? true (a limit is there), 'expr' (no limit read, but something was
+  // not read), 'nolimit' (read in full, nothing limits who), false (no condition, or an empty one).
+  function limitOf(c) {
+    if (c === null) return false;
+    // "", "*" or a wide CIDR limits no one; a "*" inside a longer value (".../ou-x/*") is not judged (not checked).
+    const plainOk = (k, v) => (v === '' || /^[*?]+$/.test(v) || (IP_KEYS.includes(k) && !cidrNarrow(v)) ? false : holdsWildcard(v) ? 'unread' : true);
+    const states = c.entries.map(en => entryState(en, k => LIMIT_KEYS.includes(k), plainOk));
+    const vpc = c.entries.some((en, i) => states[i] === 'limit' && VPC_KEYS.includes(en.key.toLowerCase()));
+    c.entries.forEach((en, i) => { if (states[i] === 'limit' && en.key.toLowerCase() === 'aws:vpcsourceip' && !vpc) states[i] = 'none'; });
+    if (states.includes('limit')) return true;
+    if (c.unread || states.includes('unread')) return 'expr';
+    return c.entries.length ? 'nolimit' : false;
+  }
+  // Does a condition limit who a web identity provider lets assume a role? A literal limit on <provider>:sub is needed
+  // (Cognito: :aud, the identity pool id, also counts). For GitHub the sub value must name a literal owner: repo:<owner>/...
+  // Returns true, 'expr' (not read) or false.
+  function fedLimitOf(c, provider) {
+    if (c === null) return false;
+    const p = provider.toLowerCase();
+    const keys = [p + ':sub'].concat(p === 'cognito-identity.amazonaws.com' ? [p + ':aud'] : []);
+    const github = p === 'token.actions.githubusercontent.com';
+    const ok = (k, v) => (github ? /^repo:[^\/*?$]+\//.test(v) : v === '' || /^[*?]+$/.test(v) ? false : holdsWildcard(v) ? 'unread' : true);
+    const states = c.entries.map(en => entryState(en, k => keys.includes(k), ok));
+    if (states.includes('limit')) return true;
+    return c.unread || states.includes('unread') ? 'expr' : false;
+  }
+  // The provider a Federated principal names: the host after oidc-provider/ in an ARN, or the bare provider name.
+  // null for a SAML provider (judged elsewhere, not here).
+  function providerOf(s) {
+    const m = /^arn:[\w-]+:iam::[^:]*:oidc-provider\/(.+)$/i.exec(s);
+    if (m) return m[1];
+    if (/^arn:/i.test(s) || /saml-provider/i.test(s)) return null;
+    return s;
+  }
+  // Does an action (or list) cover sts:AssumeRoleWithWebIdentity? true, false or 'expr' when it is not read.
+  function webIdentityAction(raw) {
+    const vals = condValues(raw);
+    if (vals === null) return 'expr';
+    return vals.some(a => new RegExp('^' + a.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i').test('sts:AssumeRoleWithWebIdentity'));
+  }
+  const FED_OPEN = (p) => ({ sev: 'high', title: 'Role trust policy lets any identity from this provider assume the role', detail: 'A statement lets ' + p + ' assume the role with sts:AssumeRoleWithWebIdentity and no condition on ' + p + ':sub that names who' + (p === 'token.actions.githubusercontent.com' ? ' (repo:<owner>/...), so a workflow in any GitHub repository can assume it.' : ', so any identity this provider issues tokens for can assume it.'), fix: 'Add a StringEquals or StringLike condition on ' + p + ':sub naming the exact subject (for GitHub: repo:<owner>/<repo>:...), beside the :aud condition.' });
+  const FED_UNREAD = { sev: 'high', title: 'Role trust policy web identity condition not read (not checked)', detail: 'A statement lets a web identity provider assume the role, and its Federated principal, action or condition is set by a variable or expression, so this linter cannot tell whether it limits which identities may assume it.', fix: 'Write the Federated principal, the action and a :sub condition as literals.' };
+  // Principal "*" with a condition read in full that does not limit who (a transport, region or service key, an
+  // ...IfExists or negated operator, or a value that is empty, "*" or too wide).
+  const NOLIMIT = what => ({ sev: 'high', title: 'Principal * with a condition that does not limit who: open to any AWS account',detail: 'A statement in this ' + what + ' allows Principal "*" (or any account) with a condition, but no condition key limits who it applies to (such as aws:PrincipalOrgID, aws:PrincipalAccount, aws:SourceArn or aws:SourceVpce with a literal value and StringEquals, StringLike, ArnEquals, ArnLike or IpAddress), so any AWS account that meets the condition is let in.', fix: 'Add a literal aws:PrincipalOrgID, aws:PrincipalAccount or aws:SourceArn condition, or name the account or role ARNs in Principal.' });
+  // Principals of one statement, from principals blocks and dynamic "principals" blocks (their content block):
+  // 'open' when the identifiers surely include "*", 'unread' when some could not be read, else null.
+  // not_principals blocks (an Allow with them lets in everyone but the listed): 'notp' when they list literal identifiers
+  // without "*", 'unread' when they could not be read.
+  function stmtPrincipals(sb) {
+    let open = false, unread = false, notp = false;
+    const judge = (p, sure, not) => {
+      const w = wildcardOf(attr({ body: p.body, start: p.start }, 'identifiers'), true);
+      if (not) { if (w === null && sure) notp = true; else if (w === 'unread' || (w === null && !sure)) unread = true; return; }
+      if (w === 'star' && sure) open = true;
+      else if (w !== null) unread = true;
+    };
+    ['principals', 'not_principals'].forEach(name => {
+      const not = name === 'not_principals';
+      subBlocks(sb, name).forEach(p => judge(p, true, not));
+      subBlocks(sb, 'dynamic[ \\t]+"' + name + '"').forEach(d => {
+        const content = subBlocks(d, 'content');
+        if (!content.length) unread = true;
+        content.forEach(c => judge(c, forEachSure(d), not));
+      });
+    });
+    return open ? 'open' : notp ? 'notp' : unread ? 'unread' : null;
+  }
+  // source_policy_documents and override_policy_documents: the documents in the paste they merge in, and whether any
+  // entry is not a document judged in the same paste.
+  function mergedDocs(d, ctx) {
+    const docs = [];
+    let unread = false;
+    ['source_policy_documents', 'override_policy_documents'].forEach(k => {
+      const v = attr(d, k);
+      if (v === null) return;
+      if (v.trim()[0] !== '[') { unread = true; return; }
+      splitList(v.trim().slice(1, matchClose(v.trim(), 1, '[', ']'))).map(s => s.trim()).filter(Boolean).forEach(s => {
+        const ref = /^data\.aws_iam_policy_document\.([\w-]+)\.json$/.exec(s);
+        const doc = ref && ctx.blocks.find(o => o.kind === 'data' && o.type === 'aws_iam_policy_document' && o.name === ref[1]);
+        if (doc) docs.push(doc); else unread = true;
+      });
+    });
+    return { docs, unread };
+  }
+  // Statements of a policy document (and the documents it merges in) that are not Deny and have no condition: `open`
+  // when principals include "*", `notp` when not_principals lets in everyone but the listed, `unread` when principals
+  // (or dynamic statements) could not be read, `effect` when such a statement's effect is not a literal, `starCond` when
+  // principals "*" have a condition that is not read, `cond` for any other condition not read, `merged` when merged
+  // documents are not in the paste.
+  function docPrincipals(d, ctx, seen) {
+    seen = seen || new Set();
+    const r = { open: false, notp: false, unread: subBlocks(d, 'dynamic[ \\t]+"statement"').length > 0, effect: false, cond: false, starCond: false, nolimit: false, merged: false };
+    if (seen.has(d)) return r;
+    seen.add(d);
+    subBlocks(d, 'statement').forEach(s => {
+      const sb = { body: s.body, start: s.start };
+      const eff = effectOf(attr(sb, 'effect'));
+      if (eff === 'Deny') return;
+      const p = stmtPrincipals(sb);
+      if (!p) return;
+      // principals "*", not_principals and unread ones all need a condition that limits who (limitOf).
+      const cond = limitOf(docCondEntries(sb));
+      if (cond === true) return;
+      if (eff === 'expr') r.effect = true;
+      else if (cond === 'expr') { if (p === 'open') r.starCond = true; else r.cond = true; }
+      else if (cond === 'nolimit' && p === 'open') r.nolimit = true;
+      else r[p] = true;
+    });
+    const m = mergedDocs(d, ctx);
+    if (m.unread) r.merged = true;
+    m.docs.forEach(o => { const s = docPrincipals(o, ctx, seen); Object.keys(r).forEach(k => { r[k] = r[k] || s[k]; }); });
+    return r;
+  }
+  // How a resource's policy is given: as text in the paste, as a policy document in the paste, or not readable here
+  // (file(), a variable, a document that is not in the paste). null when there is no policy attribute. `key` names the
+  // attribute when it is not `policy` (a role's assume_role_policy).
+  function policyOf(b, ctx, key) {
+    const v = attr(b, key || 'policy');
+    if (v === null) return null;
+    const ref = /^data\.aws_iam_policy_document\.([\w-]+)\.json$/.exec(v.trim());
+    if (ref) {
+      const doc = ctx.blocks.find(o => o.kind === 'data' && o.type === 'aws_iam_policy_document' && o.name === ref[1]);
+      return doc ? { doc } : { unread: true };
+    }
+    // JSON text is parsed and written back out, so JSON escapes (*, escaped keys) are read as AWS reads them.
+    const json = s => { try { return statementsRead({ text: JSON.stringify(JSON.parse(s)), decoded: true }); } catch (e) { return { unread: true }; } };
+    // A string literal is read as Terraform reads it (escapes undone), then must be JSON; a template is not read.
+    if (v[0] === '"') {
+      const s = unescapeString(v);
+      return s === null ? { unread: true } : json(s);
+    }
+    if (/^<</.test(v)) {
+      const nl = v.indexOf('\n'), last = v.lastIndexOf('\n');
+      const body = last > nl ? v.slice(nl + 1, last) : '';
+      // A heredoc is a template: no backslash escapes of its own, $${ and %%{ are literal. Without a template it must be JSON.
+      if (!/(^|[^$])\$\{|(^|[^%])%\{/.test(body)) return json(body.replace(/\$\$\{/g, '${').replace(/%%\{/g, '%{'));
+      // With a template it is read in place, with JSON's \uXXXX escapes undone; one that makes a quote or backslash is not read.
+      let bad = false;
+      const text = body.replace(/\\u([0-9A-Fa-f]{4})/g, (m, h) => {
+        const c = String.fromCharCode(parseInt(h, 16));
+        if (c === '"' || c === '\\' || c < ' ') { bad = true; return m; }
+        return c;
+      });
+      return bad ? { unread: true } : statementsRead({ text });
+    }
+    // jsonencode of an object literal is read in place; of a variable, local or function result it is not.
+    if (/^jsonencode\(\s*\{/.test(v)) return statementsRead({ text: v });
+    return { unread: true };
+  }
+  // Policy text read in place must give its statements as an object, or a list of objects: Statement = local.s,
+  // [local.s1] or a for expression is not read (the readable part is still judged).
+  function statementsRead(given) {
+    const re = /(^|[^A-Za-z])"?Statement"?\s*[=:]\s*/g;
+    let m, any = false, unread = false;
+    while ((m = re.exec(given.text)) !== null) {
+      any = true;
+      const v = valueAt(given.text, m.index + m[0].length);
+      if (v === '{') continue;
+      if (v[0] !== '[') { unread = true; continue; }
+      if (splitList(v.slice(1, -1)).map(s => s.trim()).filter(Boolean).some(s => s[0] !== '{')) unread = true;
+    }
+    if (!any || unread) given.partly = true;
+    return given;
+  }
+  const POLICY_UNREAD = { sev: 'med', title: 'Policy not read (not checked)', detail: 'The policy is loaded with file(), a variable or a policy document that is not in the paste, so its statements were not checked.', fix: 'Paste the policy (or its aws_iam_policy_document) together with the resource, or check it with IAM Access Analyzer.' };
+  // The value written after `key =` or `"key":` at offset i of policy text: a list, a string, a bare template, a map
+  // (returned as '{', since its own keys are read on their own) or a reference up to the next comma or bracket.
+  function valueAt(text, i) {
+    const c = text[i];
+    if (c === '[') return text.slice(i, matchClose(text, i + 1, '[', ']') + 1);
+    if (c === '"') return text.slice(i, skipString(text, i));
+    if (c === '{') return '{';
+    if (c === '$' && text[i + 1] === '{') return text.slice(i, skipTemplate(text, i + 2, 1));
+    const m = /^[^\s,}\]]+/.exec(text.slice(i, i + 200));
+    return m ? m[0] : '';
+  }
+  // Statements of policy text (JSON, heredoc or jsonencode) whose `key` holds the bare wildcard ('star') or a value that
+  // could resolve to it ('unread'), each with its effect ('Allow', 'Deny', or 'expr' when not a literal) and its
+  // condition (textCond). With `all`, every statement that sets the key is returned, `w` null when no value can be "*".
+  // A key inside a NotPrincipal map belongs to NotPrincipal and is skipped.
+  function keyStatements(text, key, all) {
+    const out = [];
+    const re = new RegExp('(^|[^A-Za-z])"?' + key + '"?\\s*[=:]\\s*', 'g');
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      const at = m.index + m[0].length;
+      const v = valueAt(text, at);
+      const w = wildcardOf(v === '{' ? null : v, /^(Principal|AWS|NotPrincipal)$/.test(key));
+      if (w === null && !all) continue;
+      const os = objectStart(text, m.index + m[1].length);
+      if (os > 0 && /"?NotPrincipal"?\s*[=:]\s*$/.test(text.slice(Math.max(0, os - 40), os))) continue;
+      const stmt = enclosingObject(text, m.index + m[1].length);
+      const e = /(^|[^A-Za-z])"?Effect"?\s*[=:]\s*/.exec(stmt);
+      out.push({ stmt, w, star: w === 'star', value: v === '{' ? text.slice(at, matchClose(text, at + 1, '{', '}') + 1) : v,
+        effect: effectOf(e ? valueAt(stmt, e.index + e[0].length) : null), cond: textCond(stmt), lim: limitOf(textCondEntries(stmt)) });
+    }
+    return out;
+  }
+  // NotPrincipal of one statement: 'notp' when it lists literal principals without "*" (everyone but those is let in),
+  // 'unread' when a value is set by a variable, reference or template, null when it lists "*" (no one).
+  function notPrincipalOf(v) {
+    if (v[0] !== '{') { const w = wildcardOf(v, true); return w === 'star' ? null : w === 'unread' ? 'unread' : 'notp'; }
+    const inner = v.slice(1, -1);
+    let star = false, unread = false;
+    let i = 0;
+    while (i < inner.length) {
+      const c = inner[i];
+      if (c === '"') { i = Math.max(skipString(inner, i), i + 1); continue; }
+      if (c !== '=' && c !== ':') { i++; continue; }
+      let j = i + 1;
+      while (/\s/.test(inner[j] || '')) j++;
+      const v = valueAt(inner, j);
+      const w = wildcardOf(v === '{' || !v ? 'x' : v, true);
+      if (w === 'star') star = true; else if (w === 'unread') unread = true;
+      i = j + Math.max(v.length, 1);
+    }
+    return unread ? 'unread' : star ? null : 'notp';
+  }
+  // One finding for statements whose effect is not a literal: one step below the worst finding it would otherwise be.
+  const EFFECT_UNREAD = (what, sevs) => ({ sev: sevs.length ? STEP[worst(sevs)] : 'low', title: what + ' not read (not checked)', detail: 'A statement takes its Effect from a variable or expression, so this linter cannot tell whether it allows or denies' + (sevs.length ? ' what it lists, which would be flagged as an Allow.' : '.'), fix: 'Check what the effect resolves to, or write it as a literal "Allow" or "Deny".' });
+
+  const PRINCIPALS_UNREAD = what => ({ sev: 'med', title: what + ' not read (not checked)', detail: 'A statement takes its principal identifiers from a variable, reference or expression, so this linter cannot tell whether they include "*".', fix: 'Check what the identifiers resolve to, or list the account or role ARNs as literals.' });
+  const COND_UNREAD = what => ({ sev: 'med', title: what + ' not read (not checked)', detail: 'A statement that would be open to any principal or resource takes its condition from a variable, expression or dynamic block, so this linter cannot tell whether it limits anything.', fix: 'Write the condition with literal operators, keys and values, or check what it resolves to.' });
+  const NOT_ACTION = what => ({ sev: 'high', title: what + ': every action but the listed', detail: 'An Allow statement names the actions it does NOT grant, so it grants every other action, including ones AWS adds later.', fix: 'List the actions to allow with Action instead of NotAction.' });
+  const KMS_NOTP = { sev: 'high', title: 'KMS key policy open to all but the listed principals', detail: 'An Allow statement uses NotPrincipal with no Condition that limits who, so every AWS principal except the ones listed can be granted use of the key.', fix: 'Name the account or role ARNs in Principal instead of using NotPrincipal.' };
+  const MERGED_UNREAD = what => ({ sev: 'high', title: what + ' not read (not checked)', detail: 'source_policy_documents or override_policy_documents names a document that is not an aws_iam_policy_document in the paste, so the merged statements were not checked.', fix: 'Paste the merged documents together with this one, or check the result with IAM Access Analyzer.' });
+  const POLICY_PARTLY = what => ({ sev: 'med', title: what + ' not read (not checked)', detail: 'The policy takes its statements (or the whole document) from a variable, local or expression, so those statements were not checked.', fix: 'Write the statements as literals in the paste, or check the policy with IAM Access Analyzer.' });
+  const ACTION_STAR = { sev: 'crit', title: 'IAM policy with Action: "*"', detail: 'A statement grants every action.', fix: 'List specific actions. Use IAM Access Analyzer to identify minimum needed set.' };
+  const RESOURCE_STAR = { sev: 'high', title: 'Resource: "*" with no Condition', detail: 'No runtime scoping.', fix: 'Add Conditions (aws:RequestedRegion, aws:ResourceTag, aws:PrincipalArn) or scope to specific ARNs.' };
+  const ACTIONS_UNREAD = what => ({ sev: 'high', title: what + ' not read (not checked)', detail: 'A statement takes its actions from a variable or expression, so this linter cannot tell whether they include "*".', fix: 'Check what the actions resolve to, or list them as literals.' });
+  const RESOURCES_UNREAD = what => ({ sev: 'med', title: what + ' not read (not checked)', detail: 'A statement with no condition takes its resources from a variable or expression, so this linter cannot tell whether they include "*".', fix: 'Check what the resources resolve to, or list the ARNs as literals.' });
+  const KMS_OPEN = { sev: 'high', title: 'KMS key policy open to any principal', detail: 'A key policy statement allows Principal "*" with no Condition, so any AWS account can be granted use of the key.', fix: 'Name the account or role ARNs in Principal, or add a Condition such as aws:PrincipalOrgID or kms:CallerAccount.' };
+  // Principal "*" with a condition that is not read: one high finding that does not state "open" as fact. It takes the
+  // place of the medium "condition not read" line for that statement.
+  const PRINCIPAL_COND = what => ({ sev: 'high', title: 'Principal * is open unless the condition limits it: condition not read (not checked)', detail: 'A statement in this ' + what + ' allows Principal "*" and takes its condition from a variable, expression or dynamic block. Unless that condition limits who it applies to, any AWS account is let in; this linter could not read it.', fix: 'Write the condition with literal operators, keys and values (for example aws:PrincipalOrgID), or name the account or role ARNs in Principal.' });
+  // Resource policies judged by their principals: a KMS key (aws_kms_key, aws_kms_key_policy) and an S3 bucket policy.
+  const KEY_POLICY = { name: 'Key policy', what: 'key policy', open: KMS_OPEN, notp: KMS_NOTP };
+  const BUCKET_POLICY = { name: 'Bucket policy', what: 'bucket policy',
+    open: { sev: 'crit', title: 'Bucket policy open to any principal', detail: 'This aws_s3_bucket_policy allows Principal "*" with no Condition, so anyone (any AWS account, and anonymous requests) gets what the statement grants.', fix: 'Name the account or role ARNs in Principal, or add a Condition such as aws:PrincipalOrgID or aws:SourceVpce.' },
+    notp: { sev: 'high', title: 'Bucket policy open to all but the listed principals', detail: 'This aws_s3_bucket_policy has an Allow statement with NotPrincipal and no Condition that limits who, so every principal except the ones listed gets what it grants.', fix: 'Name the account or role ARNs in Principal instead of using NotPrincipal.' } };
+  // A role's trust policy (assume_role_policy): who may assume the role.
+  const TRUST_POLICY = { key: 'assume_role_policy', name: 'Trust policy', what: 'role trust policy',
+    open: { sev: 'high', title: 'Role trust policy lets any principal assume the role', detail: 'assume_role_policy allows Principal "*" (or AWS "*") with no Condition, so any AWS account can assume this role and act with its permissions.', fix: 'Name the account, role or service principal that should assume the role, or add a Condition such as aws:PrincipalOrgID or sts:ExternalId.' },
+    notp: { sev: 'high', title: 'Role trust policy open to all but the listed principals', detail: 'assume_role_policy has an Allow statement with NotPrincipal and no Condition that limits who, so every principal except the ones listed can assume this role.', fix: 'Name the principals that should assume the role in Principal instead of using NotPrincipal.' } };
+  // Resource policies of other services (SQS, SNS, ECR, Secrets Manager), judged by their principals like a bucket policy.
+  const RESOURCE_POLICY = { name: 'Resource policy', what: 'resource policy',
+    open: { sev: 'high', title: 'Resource policy open to any principal', detail: 'A statement allows Principal "*" (or AWS "*") with no Condition, so any AWS account gets what the statement grants.', fix: 'Name the account or role ARNs in Principal, or add a Condition such as aws:PrincipalOrgID or aws:SourceArn.' },
+    notp: { sev: 'high', title: 'Resource policy open to all but the listed principals', detail: 'An Allow statement uses NotPrincipal with no Condition that limits who, so every principal except the ones listed gets what it grants.', fix: 'Name the account or role ARNs in Principal instead of using NotPrincipal.' } };
+  // The AWS managed AdministratorAccess policy, in any partition.
+  const ADMIN_ARN = /^arn:aws[\w-]*:iam::aws:policy\/AdministratorAccess$/;
+  const ADMIN_ATTACHED = key => ({ sev: 'high', title: 'Administrator access attached', detail: key + ' attaches the AWS managed AdministratorAccess policy, which allows every action on every resource.', fix: 'Attach a policy that lists only the actions this principal needs.' });
+  const ATTACHED_UNREAD = (key, list) => ({ sev: 'low', title: 'Attached policy not read (not checked)', detail: key + (list ? ' is set by a variable or expression, so the policies it attaches were not checked.' : ' names a policy that is not in the paste (an AWS managed policy, a variable or another file), so what it grants was not checked.'), fix: 'Paste the aws_iam_policy together with the attachment, or check the attached policy with IAM Access Analyzer.' });
+  // A bucket's own checks when a companion resource points at a bucket that is not in the paste.
+  const NO_BUCKET = (b, which) => ({ sev: 'low', title: 'Bucket checks: its bucket is not in the paste (not checked)', detail: 'This ' + b.type + ' points at ' + which + ', which is not in the paste, so the checks that need the bucket (public ACL, public access block, encryption and versioning of the bucket itself) were not run.', fix: 'Paste the aws_s3_bucket together with its companion resources, then lint again.' });
+
+  // ---------- Rules, one per resource type ----------
   const RULES = {
-    'aws_s3_bucket': (b, all) => {
+    'aws_s3_bucket': (b, ctx) => {
       const f = [];
-      if (/acl\s*=\s*"public-read(-write)?"/.test(b.body)) {
+      const acl = lit(attr(b, 'acl'));
+      // Companion resources of one type that surely point at this bucket, and whether others may (bucket not read).
+      const companions = type => {
+        const of = ctx.ofType(type);
+        return { sure: of.filter(o => pointsAt(o, b) === true), maybe: of.filter(o => pointsAt(o, b) === 'expr') };
+      };
+      const acls = companions('aws_s3_bucket_acl');
+      const aclRes = acls.sure;
+      const riskyAcl = o => { const v = attr(o, 'acl'); return v !== null && (lit(v) === null || PUBLIC_ACL.test(lit(v))); };
+      if ((acl !== null && PUBLIC_ACL.test(acl)) || aclRes.some(o => PUBLIC_ACL.test(lit(attr(o, 'acl')) || ''))) {
         f.push({ sev: 'crit', title: 'Public S3 bucket ACL', detail: 'ACL grants read (or write) to AllUsers / AuthenticatedUsers.', fix: 'Set acl = "private" and use bucket policies + aws_s3_bucket_public_access_block.' });
+      } else if ([attr(b, 'acl')].concat(aclRes.map(o => attr(o, 'acl'))).some(v => v !== null && lit(v) === null)) {
+        f.push({ sev: 'high', title: 'acl not read (not checked)', detail: 'The bucket ACL is set by a variable or expression, so this linter cannot tell whether it is public-read or public-read-write.', fix: 'Check what acl resolves to in every environment, or set it as a literal such as "private".' });
+      } else if (acls.maybe.some(riskyAcl)) {
+        f.push(TARGET_UNREAD('aws_s3_bucket_acl', 'high', 'its ACL may be public'));
       }
-      const pab = all.find(x => x.type === 'aws_s3_bucket_public_access_block' && x.body.includes(b.name));
-      if (!pab) {
+      const pabs = companions('aws_s3_bucket_public_access_block');
+      const pab = pabs.sure[0];
+      if (!pab && pabs.maybe.length) {
+        f.push(Object.assign(TARGET_UNREAD('aws_s3_bucket_public_access_block', 'high', 'without one, public access is not blocked'), { line: ctx.lineAt(pabs.maybe[0].keyAt) }));
+      } else if (!pab) {
         f.push({ sev: 'high', title: 'No aws_s3_bucket_public_access_block', detail: 'Without explicit Public Access Block, IAM/ACL drift can re-expose the bucket.', fix: 'Add aws_s3_bucket_public_access_block with all four flags = true.' });
+      } else {
+        f.push(...pabFindings(pab, ctx));
       }
-      const sse = all.find(x => x.type === 'aws_s3_bucket_server_side_encryption_configuration' && x.body.includes(b.name));
-      if (!sse) {
+      const sseRes = companions('aws_s3_bucket_server_side_encryption_configuration');
+      const sse = subBlocks(b, 'server_side_encryption_configuration').length || sseRes.sure.length;
+      if (!sse && sseRes.maybe.length) {
+        f.push(TARGET_UNREAD('aws_s3_bucket_server_side_encryption_configuration', 'med', 'without one, no SSE configuration is set'));
+      } else if (!sse) {
         f.push({ sev: 'high', title: 'No SSE configuration', detail: 'No aws_s3_bucket_server_side_encryption_configuration found for this bucket.', fix: 'Add SSE-KMS with a customer-managed key. SSE-S3 is acceptable for non-sensitive data.' });
       }
-      const ver = all.find(x => x.type === 'aws_s3_bucket_versioning' && x.body.includes(b.name));
-      if (!ver) {
+      const vers = subBlocks(b, 'versioning').map(v => boolOf(attr({ body: v.body, start: v.start }, 'enabled')));
+      const verRes = companions('aws_s3_bucket_versioning');
+      const verSure = verRes.sure.map(versioningOn);
+      const ver = vers.includes(true) || verSure.includes(true);
+      if (!ver && verRes.maybe.length) {
+        f.push(TARGET_UNREAD('aws_s3_bucket_versioning', 'low', 'without one, versioning is off'));
+      } else if (!ver && (vers.includes('expr') || verSure.includes('expr'))) {
+        f.push(boolUnread('versioning enabled', 'med', 'versioning is on'));
+      } else if (!ver && verSure.length) {
+        f.push(VERSIONING_OFF(verRes.sure[0]));
+      } else if (!ver) {
         f.push({ sev: 'med', title: 'No versioning configured', detail: 'Without versioning, accidental or malicious deletion is unrecoverable.', fix: 'Add aws_s3_bucket_versioning with status = "Enabled".' });
       }
       return f;
     },
-    'aws_security_group': (b) => {
+    'aws_security_group': (b, ctx) => {
       const f = [];
-      const ingress = b.body.match(/ingress\s*\{[\s\S]*?\}/g) || [];
-      ingress.forEach(rule => {
-        const open = /cidr_blocks\s*=\s*\[\s*"0\.0\.0\.0\/0"/.test(rule) || /cidr_blocks\s*=\s*\["::\/0"/.test(rule);
-        if (open) {
-          const port = (rule.match(/from_port\s*=\s*(\d+)/) || [])[1];
-          const sensitive = ['22','3389','3306','5432','27017','6379','9200','5984','11211','1433','5984'];
-          if (port && sensitive.includes(port)) {
-            f.push({ sev: 'crit', title: 'Sensitive port open to 0.0.0.0/0', detail: 'Port ' + port + ' (' + portName(port) + ') open to the world.', fix: 'Restrict cidr_blocks to specific IPs/CIDR. Use SSM Session Manager or bastion for SSH/RDP.' });
-          } else if (port) {
-            f.push({ sev: 'high', title: 'Port open to 0.0.0.0/0', detail: 'Port ' + port + ' open to the world.', fix: 'Restrict cidr_blocks. If public exposure is intentional, document and confirm.' });
-          } else if (/from_port\s*=\s*0/.test(rule) && /to_port\s*=\s*65535/.test(rule)) {
-            f.push({ sev: 'crit', title: 'All ports open to 0.0.0.0/0', detail: 'Ingress rule allows every TCP/UDP port from anywhere.', fix: 'Specify exact ports.' });
-          }
-        }
+      ['ingress', 'egress'].forEach(dir => {
+        const all = ruleBlocks(b, dir);
+        all.rules.forEach(s => {
+          const sb = { body: s.body, start: s.start };
+          f.push(...ruleFindings(Object.assign({ dir, from: num(attr(sb, 'from_port')), to: num(attr(sb, 'to_port')), proto: protoOf(attr(sb, 'protocol')),
+            line: ctx.lineAt(s.keyAt) }, cidrsOf(sb, ['cidr_blocks', 'ipv6_cidr_blocks']))));
+        });
+        all.unread.forEach(at => f.push({ sev: 'med', title: dir[0].toUpperCase() + dir.slice(1) + ' rules not read (not checked)', detail: dir + ' is set by a variable or expression, so its rules were not checked.', fix: 'Check what the rules resolve to, or write them as ' + dir + ' blocks.', line: ctx.lineAt(at) }));
       });
       return f;
     },
-    'aws_db_instance': (b) => {
-      const f = [];
-      if (/publicly_accessible\s*=\s*true/.test(b.body)) {
-        f.push({ sev: 'crit', title: 'RDS publicly accessible', detail: 'Database has a public endpoint.', fix: 'Set publicly_accessible = false. Access via VPC.' });
-      }
-      if (!/storage_encrypted\s*=\s*true/.test(b.body)) {
-        f.push({ sev: 'high', title: 'RDS storage not encrypted', detail: 'storage_encrypted is false or unset. Data at rest unencrypted.', fix: 'Set storage_encrypted = true and kms_key_id to a CMK.' });
-      }
-      const pwMatch = b.body.match(/password\s*=\s*("[^"]*"|'[^']*')/);
-      if (pwMatch && !pwMatch[1].startsWith('"${') && !/var\./.test(pwMatch[1]) && !/random_password/.test(pwMatch[1]) && !/data\./.test(pwMatch[1])) {
-        f.push({ sev: 'crit', title: 'RDS password hardcoded', detail: 'password is a literal string. Goes into state file as plaintext, into git history.', fix: 'Use random_password resource or Secrets Manager. Reference via aws_secretsmanager_secret_version.' });
-      }
-      if (/skip_final_snapshot\s*=\s*true/.test(b.body)) {
-        f.push({ sev: 'med', title: 'skip_final_snapshot = true', detail: 'No backup taken on destroy. Production loss.', fix: 'For production, set skip_final_snapshot = false and define final_snapshot_identifier.' });
-      }
-      if (!/backup_retention_period/.test(b.body) || /backup_retention_period\s*=\s*0/.test(b.body)) {
-        f.push({ sev: 'med', title: 'Backup retention not set or zero', detail: 'No automated backups.', fix: 'Set backup_retention_period to at least 7 (production: 14-35).' });
-      }
-      if (!/deletion_protection\s*=\s*true/.test(b.body)) {
-        f.push({ sev: 'low', title: 'Deletion protection off', detail: 'RDS instance can be destroyed by a single terraform apply.', fix: 'Set deletion_protection = true for production.' });
-      }
-      return f;
+    'aws_security_group_rule': (b, ctx) => ruleFindings(Object.assign({ dir: lit(attr(b, 'type')) === 'egress' ? 'egress' : 'ingress',
+      from: num(attr(b, 'from_port')), to: num(attr(b, 'to_port')), proto: protoOf(attr(b, 'protocol')),
+      line: ctx.lineAt(b.keyAt) }, cidrsOf(b, ['cidr_blocks', 'ipv6_cidr_blocks']))),
+    'aws_vpc_security_group_ingress_rule': (b, ctx) => vpcRule(b, ctx, 'ingress'),
+    'aws_vpc_security_group_egress_rule': (b, ctx) => vpcRule(b, ctx, 'egress'),
+    'aws_db_instance': (b, ctx) => rdsFindings(b, ctx, false),
+    'aws_rds_cluster': (b, ctx) => rdsFindings(b, ctx, true),
+    'aws_rds_cluster_instance': (b) => {
+      const pub = boolOf(attr(b, 'publicly_accessible'));
+      if (pub === 'expr') return [boolUnread('publicly_accessible', 'high', 'this cluster instance has a public endpoint')];
+      return pub === true ? [{ sev: 'crit', title: 'RDS cluster instance publicly accessible', detail: 'This cluster instance has a public endpoint.', fix: 'Set publicly_accessible = false. Access via VPC.' }] : [];
     },
-    'aws_lambda_function': (b) => {
+    'aws_lambda_function': (b, ctx) => {
       const f = [];
-      const env = b.body.match(/environment\s*\{[\s\S]*?\n\s*\}/);
-      if (env) {
-        const vars = env[0].match(/(\w+)\s*=\s*("[^"]*"|'[^']*')/g) || [];
-        vars.forEach(v => {
-          const m = v.match(/(\w+)\s*=\s*(.+)/);
-          if (!m) return;
-          if (looksLikeSecret(m[2]) || /password|secret|token|api_?key/i.test(m[1])) {
-            f.push({ sev: 'crit', title: 'Lambda env var looks like a secret: ' + m[1], detail: 'Environment variables are stored in clear in the function configuration and visible to anyone with lambda:GetFunction.', fix: 'Use Secrets Manager or SSM Parameter Store SecureString. Reference via data source. Rotate the leaked credential.' });
+      const env = subBlocks(b, 'environment');
+      env.forEach(e => {
+        const re = /(^|\n)[ \t]*"?(\w+)"?[ \t]*=[ \t]*("(?:[^"\\\n]|\\.)*")/g;
+        let m;
+        while ((m = re.exec(e.body)) !== null) {
+          const value = lit(m[3]);
+          if (value === null || value === '') continue;
+          if (looksLikeSecret(value) || SECRET_NAME.test(m[2])) {
+            const line = ctx.lineAt(e.start + m.index + m[1].length);
+            ctx.secretLines.add(line);
+            f.push({ sev: 'crit', title: 'Lambda env var looks like a secret: ' + m[2], detail: 'Environment variables are stored in clear in the function configuration and visible to anyone with lambda:GetFunction.', fix: 'Use Secrets Manager or SSM Parameter Store SecureString. Reference via data source. Rotate the leaked credential.', line });
           }
-        });
-      }
-      if (env && !/kms_key_arn/.test(b.body)) {
+        }
+      });
+      if (env.length && !has(b, 'kms_key_arn')) {
         f.push({ sev: 'low', title: 'Lambda env not encrypted with CMK', detail: 'Default AWS-managed KMS is acceptable for non-sensitive data; CMK gives audit and rotation control.', fix: 'Set kms_key_arn to a CMK ARN.' });
       }
-      if (!/tracing_config/.test(b.body)) {
+      if (!subBlocks(b, 'tracing_config').length) {
         f.push({ sev: 'low', title: 'X-Ray tracing not enabled', detail: 'No tracing_config block. Limited investigation visibility for incidents.', fix: 'Add tracing_config { mode = "Active" }.' });
       }
-      return f;
-    },
-    'aws_iam_policy': (b) => {
-      const f = [];
-      if (/Action\s*=\s*"\*"/.test(b.body) || /"Action"\s*:\s*"\*"/.test(b.body)) {
-        f.push({ sev: 'crit', title: 'IAM policy with Action: "*"', detail: 'Grants every action.', fix: 'List specific actions. Use IAM Access Analyzer to identify minimum needed set.' });
-      }
-      if (/Resource\s*=\s*"\*"/.test(b.body) && !/Condition/.test(b.body)) {
-        f.push({ sev: 'high', title: 'Resource: "*" with no Condition', detail: 'No runtime scoping.', fix: 'Add Conditions (aws:RequestedRegion, aws:ResourceTag, aws:PrincipalArn) or scope to specific ARNs.' });
+      if (!has(b, 'reserved_concurrent_executions')) {
+        f.push({ sev: 'low', title: 'No reserved concurrency', detail: 'reserved_concurrent_executions is unset, so one busy or abused function can use the whole account concurrency pool.', fix: 'Set reserved_concurrent_executions to the most the function should ever run at once.' });
       }
       return f;
     },
-    'aws_kms_key': (b) => {
+    'aws_iam_policy': (b, ctx) => iamFindings(b, ctx),
+    'aws_iam_role_policy': (b, ctx) => iamFindings(b, ctx),
+    'aws_iam_user_policy': (b, ctx) => iamFindings(b, ctx),
+    'aws_iam_group_policy': (b, ctx) => iamFindings(b, ctx),
+    'data.aws_iam_policy_document': (b, ctx) => {
       const f = [];
-      if (!/enable_key_rotation\s*=\s*true/.test(b.body)) {
+      let open = false, notp = false, unread = false;
+      if (subBlocks(b, 'dynamic[ \\t]+"statement"').length) {
+        f.push({ sev: 'high', title: 'Statements not read (not checked)', detail: 'A dynamic statement block builds statements from a variable or expression, so they were not checked.', fix: 'Check what the statements resolve to, or write them as statement blocks.' });
+      }
+      if (mergedDocs(b, ctx).unread) f.push(MERGED_UNREAD('Merged policy documents'));
+      subBlocks(b, 'statement').forEach(s => {
+        const sb = { body: s.body, start: s.start };
+        const eff = effectOf(attr(sb, 'effect'));
+        if (eff === 'Deny') return;
+        // What this statement would give as an Allow; principal results are gathered for the whole document.
+        const hits = [];
+        const act = wildcardOf(attr(sb, 'actions'));
+        if (act === 'star') hits.push(ACTION_STAR);
+        else if (act === 'unread') hits.push(ACTIONS_UNREAD('Actions'));
+        const na = attr(sb, 'not_actions');
+        const naw = na === null ? 'star' : wildcardOf(na);
+        if (naw === null) hits.push(NOT_ACTION('Allow with not_actions'));
+        else if (naw === 'unread' && act !== 'unread') hits.push(ACTIONS_UNREAD('Actions'));
+        const cond = condOf(sb);
+        const who = stmtPrincipals(sb);
+        if (cond === true && (who === 'open' || who === 'unread')) {
+          // A literal condition clears Resource "*", but principals "*" need one that limits who.
+          const lim = limitOf(docCondEntries(sb));
+          if (who === 'open' && lim === 'nolimit') hits.push(NOLIMIT('policy document'));
+          else if (who === 'open' && lim === 'expr') hits.push(PRINCIPAL_COND('policy document'));
+          else if (who === 'unread' && lim !== true) hits.push({ sev: 'med', principals: 'unread' });
+        }
+        if (cond !== true) {
+          const res = wildcardOf(attr(sb, 'resources'));
+          if (cond === 'expr' && who === 'open') hits.push(PRINCIPAL_COND('policy document'));
+          else if (cond === 'expr' && (res === 'star' || who === 'notp')) hits.push(COND_UNREAD('Statement condition'));
+          else if (res === 'star') hits.push(RESOURCE_STAR);
+          if (res === 'unread') hits.push(RESOURCES_UNREAD('Resources'));
+          if ((who === 'open' || who === 'notp') && cond === false) hits.push({ sev: 'high', principals: who });
+          if (who === 'unread') hits.push({ sev: 'med', principals: 'unread' });
+        }
+        if (eff === 'expr') { f.push(EFFECT_UNREAD('Statement effect', hits.map(h => h.sev))); return; }
+        hits.forEach(h => { if (h.principals === 'open') open = true; else if (h.principals === 'notp') notp = true; else if (h.principals) unread = true; else f.push(Object.assign({}, h)); });
+      });
+      if (open) {
+        f.push({ sev: 'high', title: 'Policy document open to any principal', detail: 'A statement allows principals "*" with no condition. Used as a key, bucket or other resource policy, it lets any AWS account in.', fix: 'Name the account or role ARNs in identifiers, or add a condition such as aws:PrincipalOrgID.' });
+      }
+      if (notp) {
+        f.push({ sev: 'high', title: 'Policy document open to all but the listed principals', detail: 'An Allow statement uses not_principals with no condition. Used as a key, bucket or other resource policy, it lets in every AWS principal except the ones listed.', fix: 'Use a principals block with the account or role ARNs instead of not_principals.' });
+      }
+      if (!open && !notp && unread) {
+        f.push(PRINCIPALS_UNREAD('Principals'));
+      }
+      return f;
+    },
+    'aws_kms_key': (b, ctx) => {
+      const f = [];
+      const rot = boolOf(attr(b, 'enable_key_rotation'));
+      if (rot === 'expr') {
+        f.push(boolUnread('enable_key_rotation', 'med', 'the key is rotated'));
+      } else if (rot !== true) {
         f.push({ sev: 'med', title: 'KMS rotation not enabled', detail: 'enable_key_rotation is false or unset. Many compliance frameworks require annual rotation.', fix: 'Set enable_key_rotation = true.' });
       }
-      if (!/deletion_window_in_days/.test(b.body)) {
+      if (!has(b, 'deletion_window_in_days')) {
         f.push({ sev: 'low', title: 'No deletion window set', detail: 'Default is 30 days, which is the longest. Setting explicitly documents intent.', fix: 'Set deletion_window_in_days = 30.' });
+      }
+      f.push(...policyPrincipalFindings(b, ctx, KEY_POLICY));
+      return f;
+    },
+    'aws_kms_key_policy': (b, ctx) => policyPrincipalFindings(b, ctx, KEY_POLICY),
+    'aws_s3_bucket_policy': (b, ctx) => policyPrincipalFindings(b, ctx, BUCKET_POLICY),
+    'aws_s3_account_public_access_block': (b, ctx) => pabFindings(b, ctx),
+    'aws_iam_policy_attachment': (b, ctx) => attachmentFindings(b, ctx),
+    'aws_iam_role_policy_attachment': (b, ctx) => attachmentFindings(b, ctx),
+    'aws_iam_user_policy_attachment': (b, ctx) => attachmentFindings(b, ctx),
+    'aws_iam_group_policy_attachment': (b, ctx) => attachmentFindings(b, ctx),
+    'aws_iam_role_policy_attachments_exclusive': (b, ctx) => managedArnFindings(b, ctx, 'policy_arns'),
+    'aws_iam_user_policy_attachments_exclusive': (b, ctx) => managedArnFindings(b, ctx, 'policy_arns'),
+    'aws_iam_group_policy_attachments_exclusive': (b, ctx) => managedArnFindings(b, ctx, 'policy_arns'),
+    // A role: its trust policy, its inline policies (judged as aws_iam_role_policy) and its managed policy ARNs.
+    'aws_iam_role': (b, ctx) => {
+      const f = [];
+      if (has(b, 'assume_role_policy')) f.push(...policyPrincipalFindings(b, ctx, TRUST_POLICY));
+      subBlocks(b, 'inline_policy').forEach(p => f.push(...iamFindings({ body: p.body, start: p.start }, ctx)));
+      if (subBlocks(b, 'dynamic[ \\t]+"inline_policy"').length) {
+        f.push({ sev: 'med', title: 'Inline policies not read (not checked)', detail: 'A dynamic inline_policy block builds the role\'s inline policies from a variable or expression, so they were not checked.', fix: 'Write them as inline_policy blocks (or aws_iam_role_policy resources) with literal policies.' });
+      }
+      f.push(...managedArnFindings(b, ctx, 'managed_policy_arns'));
+      return f;
+    },
+    // Anyone may invoke the function when principal is "*" and nothing (source ARN, account or organization) limits it.
+    'aws_lambda_permission': (b) => {
+      const w = wildcardOf(attr(b, 'principal'), true);
+      const lim = argLimit(b, ['source_arn', 'source_account', 'principal_org_id']);
+      if (w === null || lim === true) return [];
+      if (w === 'star' && lim === 'expr') return [{ sev: 'high', title: 'Lambda permission open to any principal unless its source limits it: source not read (not checked)', detail: 'principal = "*" and source_arn, source_account or principal_org_id is set by a variable or expression, so this linter cannot tell whether it limits who can invoke the function.', fix: 'Write source_arn (or source_account) as a literal ARN or account ID.' }];
+      if (w === 'star') return [{ sev: 'high', title: 'Lambda permission open to any principal', detail: 'principal = "*" with no source_arn, source_account or principal_org_id that limits it (unset, null, empty or a "*"), so anyone can invoke the function through this permission.', fix: 'Name the service or account principal, and set source_arn (or source_account) to the resource that calls the function.' }];
+      return [{ sev: 'med', title: 'Lambda permission principal not read (not checked)', detail: 'principal is set by a variable or expression and no source_arn, source_account or principal_org_id limits it, so this linter cannot tell whether anyone can invoke the function.', fix: 'Check what principal resolves to, or write it as a literal service or account principal with source_arn.' }];
+    },
+    'aws_sqs_queue_policy': (b, ctx) => policyPrincipalFindings(b, ctx, RESOURCE_POLICY),
+    'aws_sns_topic_policy': (b, ctx) => policyPrincipalFindings(b, ctx, RESOURCE_POLICY),
+    'aws_ecr_repository_policy': (b, ctx) => policyPrincipalFindings(b, ctx, RESOURCE_POLICY),
+    'aws_ecrpublic_repository_policy': (b, ctx) => policyPrincipalFindings(b, ctx, RESOURCE_POLICY),
+    'aws_secretsmanager_secret_policy': (b, ctx) => policyPrincipalFindings(b, ctx, RESOURCE_POLICY),
+    'aws_efs_file_system_policy': (b, ctx) => policyPrincipalFindings(b, ctx, RESOURCE_POLICY),
+    'aws_backup_vault_policy': (b, ctx) => policyPrincipalFindings(b, ctx, RESOURCE_POLICY),
+    'aws_s3control_bucket_policy': (b, ctx) => policyPrincipalFindings(b, ctx, RESOURCE_POLICY),
+    'aws_opensearch_domain_policy': (b, ctx) => policyPrincipalFindings(b, ctx, Object.assign({}, RESOURCE_POLICY, { key: 'access_policies' })),
+    'aws_elasticsearch_domain_policy': (b, ctx) => policyPrincipalFindings(b, ctx, Object.assign({}, RESOURCE_POLICY, { key: 'access_policies' })),
+    'aws_cloudwatch_log_resource_policy': (b, ctx) => policyPrincipalFindings(b, ctx, Object.assign({}, RESOURCE_POLICY, { key: 'policy_document' })),
+    'aws_codeartifact_repository_permissions_policy': (b, ctx) => policyPrincipalFindings(b, ctx, Object.assign({}, RESOURCE_POLICY, { key: 'policy_document' })),
+    // Types whose resource policy is optional: judged when it is set; with none, null keeps the block "no rules here"
+    // (its other settings are not judged), so the clean line never counts it as checked.
+    'aws_sqs_queue': (b, ctx) => optionalPolicy(b, ctx, RESOURCE_POLICY, 'policy'),
+    'aws_sns_topic': (b, ctx) => optionalPolicy(b, ctx, RESOURCE_POLICY, 'policy'),
+    'aws_secretsmanager_secret': (b, ctx) => optionalPolicy(b, ctx, RESOURCE_POLICY, 'policy'),
+    'aws_glacier_vault': (b, ctx) => optionalPolicy(b, ctx, RESOURCE_POLICY, 'access_policy'),
+    'aws_opensearch_domain': (b, ctx) => optionalPolicy(b, ctx, RESOURCE_POLICY, 'access_policies'),
+    'aws_elasticsearch_domain': (b, ctx) => optionalPolicy(b, ctx, RESOURCE_POLICY, 'access_policies'),
+    'aws_kms_replica_key': (b, ctx) => optionalPolicy(b, ctx, KEY_POLICY, 'policy'),
+    // A Lambda layer version shared with principal "*" and no organization_id is open to every AWS account.
+    'aws_lambda_layer_version_permission': (b) => {
+      const w = wildcardOf(attr(b, 'principal'), true);
+      const lim = argLimit(b, ['organization_id']);
+      if (w === null || lim === true) return [];
+      if (w === 'star' && lim === 'expr') return [{ sev: 'high', title: 'Lambda layer shared with every AWS account unless organization_id limits it: organization_id not read (not checked)', detail: 'principal = "*" and organization_id is set by a variable or expression, so this linter cannot tell whether it limits which accounts can use the layer.', fix: 'Write organization_id as a literal organization ID.' }];
+      if (w === 'star') return [{ sev: 'high', title: 'Lambda layer shared with every AWS account', detail: 'principal = "*" with no organization_id that limits it (unset, null, empty or a "*"), so any AWS account can use this layer version and read its code.', fix: 'Name the account ID in principal, or set organization_id.' }];
+      return [{ sev: 'med', title: 'Lambda layer permission principal not read (not checked)', detail: 'principal is set by a variable or expression and no organization_id limits it, so this linter cannot tell whether every AWS account can use the layer.', fix: 'Check what principal resolves to, or write the account ID as a literal.' }];
+    },
+    'aws_default_security_group': (b, ctx) => RULES.aws_security_group(b, ctx),
+    'aws_spot_instance_request': (b, ctx) => RULES.aws_instance(b, ctx),
+    'aws_docdb_cluster': (b) => storageEncFindings(b, 'DocumentDB cluster'),
+    'aws_neptune_cluster': (b) => storageEncFindings(b, 'Neptune cluster'),
+    // Redshift: publicly_accessible, and encrypted (provider default true, so only a literal false is flagged).
+    'aws_redshift_cluster': (b) => {
+      const f = publicFindings(b, 'Redshift cluster') || [];
+      const enc = boolOf(attr(b, 'encrypted'));
+      if (enc === 'expr') f.push(boolUnread('encrypted', 'high', 'the cluster is encrypted'));
+      else if (enc === false) f.push({ sev: 'high', title: 'Redshift cluster not encrypted', detail: 'encrypted = false, so the cluster and its snapshots are stored unencrypted.', fix: 'Remove encrypted = false (the default is true) or set encrypted = true with kms_key_id.' });
+      return f;
+    },
+    // A Lambda function URL with authorization_type = "NONE" can be called by anyone on the internet.
+    'aws_lambda_function_url': (b) => {
+      const v = attr(b, 'authorization_type');
+      const s = lit(v);
+      if (s === 'AWS_IAM') return [];
+      if (s === 'NONE') return [{ sev: 'high', title: 'Function URL needs no authentication', detail: 'authorization_type = "NONE", so anyone who has the URL can invoke the function.', fix: 'Set authorization_type = "AWS_IAM", or check the caller inside the function and keep a resource policy that limits it.' }];
+      return [{ sev: 'high', title: 'authorization_type not read (not checked)', detail: v === null ? 'authorization_type is not set (the provider requires it), so this linter cannot tell whether the URL needs authentication.' : 'authorization_type is set by a variable, expression or a value other than "NONE" or "AWS_IAM", so this linter cannot tell whether the URL needs authentication.', fix: 'Set authorization_type = "AWS_IAM" as a literal.' }];
+    },
+    // A DB snapshot shared with "all" is public.
+    'aws_db_snapshot': (b) => snapshotFindings(b),
+    'aws_db_cluster_snapshot': (b) => snapshotFindings(b),
+    // EBS encryption by default (provider default true): only a literal false is flagged.
+    'aws_ebs_encryption_by_default': (b) => {
+      const en = boolOf(attr(b, 'enabled'));
+      if (en === 'expr') return [boolUnread('enabled', 'med', 'EBS encryption by default is on')];
+      return en === false ? [{ sev: 'med', title: 'EBS encryption by default turned off', detail: 'enabled = false, so new EBS volumes in this region are not encrypted unless each one asks for it.', fix: 'Set enabled = true (the default).' }] : [];
+    },
+    'aws_dms_replication_instance': (b) => publicFindings(b, 'DMS replication instance'),
+    'aws_launch_configuration': (b) => imdsFindings(b).concat(rootEncFindings(b)),
+    'aws_cloudtrail': (b) => {
+      const f = [];
+      const multi = boolOf(attr(b, 'is_multi_region_trail'));
+      if (multi === 'expr') {
+        f.push(boolUnread('is_multi_region_trail', 'high', 'activity in every region is logged'));
+      } else if (multi !== true) {
+        f.push({ sev: 'high', title: 'CloudTrail not multi-region', detail: 'Activity in regions other than the trail region is not logged.', fix: 'Set is_multi_region_trail = true.' });
+      }
+      const valid = boolOf(attr(b, 'enable_log_file_validation'));
+      if (valid === 'expr') {
+        f.push(boolUnread('enable_log_file_validation', 'med', 'log files are validated'));
+      } else if (valid !== true) {
+        f.push({ sev: 'med', title: 'Log file validation off', detail: 'Logs can be tampered with after delivery without detection.', fix: 'Set enable_log_file_validation = true.' });
+      }
+      const global = boolOf(attr(b, 'include_global_service_events'));
+      if (global === 'expr') {
+        f.push(boolUnread('include_global_service_events', 'med', 'IAM and STS events are logged'));
+      } else if (global === false) {
+        f.push({ sev: 'med', title: 'Global service events not included', detail: 'IAM and STS events not logged.', fix: 'Set include_global_service_events = true (default true; do not set false).' });
+      }
+      if (!has(b, 'kms_key_id')) {
+        f.push({ sev: 'med', title: 'CloudTrail logs not encrypted with KMS', detail: 'No kms_key_id, so the log files use S3 default encryption and anyone who can read the bucket can read the logs.', fix: 'Set kms_key_id to a customer-managed KMS key.' });
       }
       return f;
     },
-    'aws_cloudtrail': (b) => {
+    'aws_launch_template': (b) => imdsFindings(b),
+    'aws_instance': (b, ctx) => {
       const f = [];
-      if (!/is_multi_region_trail\s*=\s*true/.test(b.body)) {
-        f.push({ sev: 'high', title: 'CloudTrail not multi-region', detail: 'Activity in regions other than the trail region is not logged.', fix: 'Set is_multi_region_trail = true.' });
-      }
-      if (!/enable_log_file_validation\s*=\s*true/.test(b.body)) {
-        f.push({ sev: 'med', title: 'Log file validation off', detail: 'Logs can be tampered with after delivery without detection.', fix: 'Set enable_log_file_validation = true.' });
-      }
-      if (!/include_global_service_events\s*=\s*true/.test(b.body)) {
-        f.push({ sev: 'med', title: 'Global service events not included', detail: 'IAM and STS events not logged.', fix: 'Set include_global_service_events = true (default true; do not set false).' });
+      f.push(...imdsFindings(b));
+      f.push(...rootEncFindings(b));
+      const pub = boolOf(attr(b, 'associate_public_ip_address'));
+      const ref = /aws_subnet\.([\w-]+)/.exec(attr(b, 'subnet_id') || '');
+      const subnet = ref && ctx.blocks.find(o => o.kind === 'resource' && o.type === 'aws_subnet' && o.name === ref[1]);
+      const privateNet = /private/i.test(ref ? ref[1] : '') || !!(subnet && /private/i.test(subnet.body));
+      if (pub === 'expr') {
+        f.push(boolUnread('associate_public_ip_address', privateNet ? 'high' : 'low', 'the instance gets a public IP' + (privateNet ? ' on a subnet named or tagged private' : '')));
+      } else if (pub === true) {
+        if (privateNet) {
+          f.push({ sev: 'high', title: 'Public IP on a private subnet', detail: 'associate_public_ip_address = true on an instance in subnet ' + ref[1] + ', which is named or tagged private.', fix: 'Remove associate_public_ip_address, or move the instance to a public subnet on purpose.' });
+        } else {
+          f.push({ sev: 'low', title: 'Instance gets a public IP', detail: 'associate_public_ip_address = true. Confirm the subnet is meant to be public.', fix: 'Remove it unless the instance must be reached from the internet.' });
+        }
       }
       return f;
     },
     'aws_ebs_volume': (b) => {
-      const f = [];
-      if (!/encrypted\s*=\s*true/.test(b.body)) {
-        f.push({ sev: 'high', title: 'EBS volume not encrypted', detail: 'encrypted is false or unset.', fix: 'Set encrypted = true. Enable EBS default encryption at the account level.' });
-      }
-      return f;
+      const enc = boolOf(attr(b, 'encrypted'));
+      if (enc === 'expr') return [boolUnread('encrypted', 'high', 'the volume is encrypted')];
+      return enc === true ? [] : [{ sev: 'high', title: 'EBS volume not encrypted', detail: 'encrypted is false or unset.', fix: 'Set encrypted = true. Enable EBS default encryption at the account level.' }];
     }
   };
 
-  function portName(p) {
-    return ({ '22':'SSH','3389':'RDP','3306':'MySQL','5432':'PostgreSQL','27017':'MongoDB','6379':'Redis','9200':'Elasticsearch','5984':'CouchDB','11211':'Memcached','1433':'MSSQL' })[p] || 'service';
+  // The policy attribute of a resource policy (L: KEY_POLICY, BUCKET_POLICY, TRUST_POLICY or RESOURCE_POLICY), judged by
+  // its principals.
+  function policyPrincipalFindings(b, ctx, L) {
+    const f = [];
+    const given = policyOf(b, ctx, L.key);
+    const policy = given && given.text !== undefined ? given.text : null;
+    if (given && given.unread) f.push(Object.assign({}, POLICY_UNREAD, { title: L.name + ' not read (not checked)' }));
+    if (given && given.partly) f.push(POLICY_PARTLY(L.name));
+    if (given && given.doc) {
+      const who = docPrincipals(given.doc, ctx);
+      if (who.open) f.push(Object.assign({}, L.open));
+      else if (who.notp) f.push(Object.assign({}, L.notp));
+      else {
+        if (who.nolimit) f.push(NOLIMIT(L.what));
+        if (who.starCond) f.push(PRINCIPAL_COND(L.what));
+        if (who.unread) f.push(PRINCIPALS_UNREAD(L.name + ' principals'));
+        else if (who.effect) f.push(EFFECT_UNREAD(L.name + ' statement effect', [L.open.sev]));
+        else if (who.cond) f.push(COND_UNREAD(L.name + ' condition'));
+      }
+      if (who.merged) f.push(MERGED_UNREAD(L.name + ' merged documents'));
+    }
+    if (policy !== null) {
+      // Principal "*" (or AWS "*") or NotPrincipal in an Allow statement with no Condition; a principal set by a
+      // template or a reference is not read, nor is a condition or an effect that is not a literal. Principal "*" with
+      // a condition that is not read is one high finding of its own.
+      // Principal "*" (or a wildcard account) is cleared only by a condition that limits who (limitOf): `cond` below is
+      // that for principals and for NotPrincipal alike.
+      const ps = keyStatements(policy, 'Principal').concat(keyStatements(policy, 'AWS')).map(s => Object.assign(s, { cond: s.lim === 'nolimit' ? (s.star ? 'nolimit' : false) : s.lim }))
+        .filter(s => s.effect !== 'Deny' && s.cond !== true);
+      const np = keyStatements(policy, 'NotPrincipal', true).map(s => Object.assign(s, { cond: s.lim === 'nolimit' ? false : s.lim }))
+        .filter(s => s.effect !== 'Deny' && s.cond !== true)
+        .map(s => Object.assign(s, { np: notPrincipalOf(s.value) })).filter(s => s.np);
+      const free = s => s.effect === 'Allow' && s.cond === false;
+      const starCond = ps.filter(s => s.star && s.effect === 'Allow' && s.cond === 'expr');
+      const nolimit = ps.filter(s => s.star && s.effect === 'Allow' && s.cond === 'nolimit');
+      const rest = ps.concat(np).filter(s => !starCond.includes(s) && !nolimit.includes(s));
+      if (ps.some(s => s.star && free(s))) f.push(Object.assign({}, L.open));
+      else if (np.some(s => s.np === 'notp' && free(s))) f.push(Object.assign({}, L.notp));
+      else {
+        if (nolimit.length) f.push(NOLIMIT(L.what));
+        if (starCond.length) f.push(PRINCIPAL_COND(L.what));
+        if (rest.some(free)) f.push(PRINCIPALS_UNREAD(L.name + ' principals'));
+        else if (rest.some(s => s.effect === 'Allow')) f.push(COND_UNREAD(L.name + ' condition'));
+        else if (rest.length) f.push(EFFECT_UNREAD(L.name + ' statement effect', [L.open.sev]));
+      }
+    }
+    if (L === TRUST_POLICY && given) f.push(...fedFindings(given));
+    return f;
+  }
+  // A trust policy's Federated (web identity) statements: each provider needs a literal :sub limit (fedLimitOf).
+  // One finding at most: open when any statement is open, else not checked when any could not be read.
+  function fedFindings(given) {
+    let open = null, unread = false;
+    const judge = (eff, provs, action, notAction, c) => {
+      if (eff === 'Deny') return;
+      if (provs === null || eff === 'expr') { unread = true; return; }
+      const act = action !== null ? webIdentityAction(action) : notAction !== null ? (webIdentityAction(notAction) === true ? false : webIdentityAction(notAction) === 'expr' ? 'expr' : true) : false;
+      if (act === false) return;
+      provs.map(providerOf).filter(p => p !== null).forEach(p => {
+        const lim = act === 'expr' ? 'expr' : fedLimitOf(c, p);
+        if (lim === false && open === null) open = p;
+        else if (lim === 'expr') unread = true;
+      });
+    };
+    if (given.text !== undefined) {
+      keyStatements(given.text, 'Federated', true).forEach(s => {
+        const a = /(^|[^A-Za-z])"?Action"?\s*[=:]\s*/.exec(s.stmt), na = /(^|[^A-Za-z])"?NotAction"?\s*[=:]\s*/.exec(s.stmt);
+        judge(s.effect, condValues(s.value), a ? valueAt(s.stmt, a.index + a[0].length) : null, na ? valueAt(s.stmt, na.index + na[0].length) : null, textCondEntries(s.stmt));
+      });
+    }
+    if (given.doc) {
+      subBlocks(given.doc, 'statement').forEach(s => {
+        const sb = { body: s.body, start: s.start };
+        subBlocks(sb, 'principals').forEach(p => {
+          const pb = { body: p.body, start: p.start };
+          const type = attr(pb, 'type');
+          if (type === null) return;
+          if (lit(type) === null) { unread = true; return; }
+          if (lit(type) !== 'Federated') return;
+          const ids = attr(pb, 'identifiers');
+          judge(effectOf(attr(sb, 'effect')), ids === null ? null : condValues(ids), attr(sb, 'actions'), attr(sb, 'not_actions'), docCondEntries(sb));
+        });
+      });
+    }
+    if (open !== null) return [FED_OPEN(open)];
+    return unread ? [FED_UNREAD] : [];
+  }
+  // storage_encrypted of a database cluster other than RDS: unset or false leaves data at rest unencrypted.
+  function storageEncFindings(b, what) {
+    const enc = boolOf(attr(b, 'storage_encrypted'));
+    if (enc === 'expr') return [boolUnread('storage_encrypted', 'high', 'data at rest is encrypted')];
+    return enc === true ? [] : [{ sev: 'high', title: what + ' storage not encrypted', detail: 'storage_encrypted is false or unset. Data at rest unencrypted.', fix: 'Set storage_encrypted = true and kms_key_id to a CMK.' }];
+  }
+  // publicly_accessible of a service whose other settings are not judged here: null (no rule) when it is not set.
+  function publicFindings(b, what) {
+    const pub = boolOf(attr(b, 'publicly_accessible'));
+    if (pub === null) return null;
+    if (pub === 'expr') return [boolUnread('publicly_accessible', 'high', 'the ' + what + ' has a public endpoint')];
+    return pub === true ? [{ sev: 'crit', title: what + ' publicly accessible', detail: 'publicly_accessible = true gives it a public endpoint.', fix: 'Set publicly_accessible = false. Access via VPC.' }] : [];
+  }
+  // shared_accounts of a DB snapshot: "all" makes it public; account ids only are not judged further.
+  function snapshotFindings(b) {
+    const v = attr(b, 'shared_accounts');
+    if (v === null) return [];
+    const vals = condValues(v);
+    if (vals !== null && vals.some(s => s.toLowerCase() === 'all')) return [{ sev: 'crit', title: 'Snapshot shared with every AWS account', detail: 'shared_accounts contains "all", which makes the snapshot public: any AWS account can copy it and restore the database.', fix: 'Remove "all" and list only the account IDs that need the snapshot.' }];
+    if (vals === null) return [{ sev: 'high', title: 'shared_accounts not read (not checked)', detail: 'shared_accounts is set by a variable or expression, so this linter cannot tell whether it contains "all" (public).', fix: 'List the account IDs as literals.' }];
+    return [];
+  }
+  // Arguments that limit who a "*" principal lets in (a Lambda permission's source_arn, source_account,
+  // principal_org_id; a layer permission's organization_id): true when one is a literal, non-empty and holds no wildcard (holdsWildcard);
+  // 'expr' when none is, but one is set by a variable or expression; false otherwise (unset, null, "", or a "*").
+  function argLimit(b, keys) {
+    let expr = false;
+    for (const k of keys) {
+      const v = attr(b, k);
+      if (v === null || v.trim() === 'null') continue;
+      const s = unescapeString(v.trim());
+      if (s === null) { expr = true; continue; }
+      if (s !== '' && !holdsWildcard(s)) return true;
+    }
+    return expr ? 'expr' : false;
+  }
+  // A resource policy that a type may or may not carry (key names the attribute): judged when set, null when not.
+  function optionalPolicy(b, ctx, L, key) {
+    return has(b, key) ? policyPrincipalFindings(b, ctx, Object.assign({}, L, { key })) : null;
+  }
+  // An IAM policy attachment: judged through the aws_iam_policy it names when that policy is in the paste; otherwise
+  // (an AWS managed policy, a variable, another file) what it grants is not read.
+  // The AWS managed AdministratorAccess ARN is judged as such.
+  function attachmentFindings(b, ctx) {
+    const j = arnOf(attr(b, 'policy_arn'), ctx);
+    return j === 'judged' ? [] : j === 'admin' ? [ADMIN_ATTACHED('policy_arn')] : [ATTACHED_UNREAD('policy_arn')];
+  }
+  // One attached policy ARN: 'judged' when it is an aws_iam_policy in the paste (judged by its own rule), 'admin' for the
+  // AWS managed AdministratorAccess policy, 'unread' for anything else (another managed policy, a variable, a file).
+  function arnOf(v, ctx) {
+    if (v === null) return 'unread';
+    v = v.trim();
+    const wrapped = /^"\$\{\s*([^}]*?)\s*\}"$/.exec(v);
+    if (wrapped) v = wrapped[1];
+    const ref = /^aws_iam_policy\.([\w-]+)\.arn$/.exec(v);
+    if (ref && ctx.ofType('aws_iam_policy').some(o => o.name === ref[1])) return 'judged';
+    const s = unescapeString(v);
+    return s !== null && ADMIN_ARN.test(s) ? 'admin' : 'unread';
+  }
+  // A list of attached policy ARNs (a role's managed_policy_arns, an exclusive attachment's policy_arns).
+  function managedArnFindings(b, ctx, key) {
+    let v = attr(b, key);
+    if (v === null) return [];
+    v = v.trim();
+    if (v[0] !== '[') return [ATTACHED_UNREAD(key, true)];
+    const js = splitList(v.slice(1, matchClose(v, 1, '[', ']'))).map(s => s.trim()).filter(Boolean).map(s => arnOf(s, ctx));
+    const f = [];
+    if (js.includes('admin')) f.push(ADMIN_ATTACHED(key));
+    if (js.includes('unread')) f.push(ATTACHED_UNREAD(key));
+    return f;
+  }
+  // Instance metadata of an instance or launch template. Each metadata_options block is safe when http_tokens is
+  // "required" or http_endpoint is "disabled"; 'expr' when either is not a literal (or sits in a dynamic block that may
+  // make no block); otherwise (unset or "optional") IMDSv1 still answers.
+  function imdsFindings(b) {
+    const opts = subBlocks(b, 'metadata_options').map(m => ({ body: m.body, start: m.start, sure: true }));
+    let unread = false;
+    subBlocks(b, 'dynamic[ \\t]+"metadata_options"').forEach(d => {
+      const content = subBlocks(d, 'content');
+      if (!content.length) unread = true;
+      content.forEach(c => opts.push({ body: c.body, start: c.start, sure: forEachSure(d) }));
+    });
+    const state = o => {
+      const tv = attr(o, 'http_tokens'), ev = attr(o, 'http_endpoint');
+      const tk = tv === null ? 'unset' : lit(tv) === null ? 'expr' : lit(tv);
+      const ep = ev === null ? 'enabled' : lit(ev) === null ? 'expr' : lit(ev);
+      if (tk === 'required' || ep === 'disabled') return o.sure ? 'safe' : 'expr';
+      return tk === 'expr' || ep === 'expr' ? 'expr' : 'off';
+    };
+    const st = opts.map(state).concat(unread ? ['expr'] : []);
+    if (st.includes('safe')) return [];
+    if (st.includes('expr')) {
+      return [{ sev: 'med', title: 'IMDS setting not read (not checked)', detail: 'http_tokens or http_endpoint is set by a variable or expression (or in a dynamic block that may make none), so this linter cannot tell whether IMDSv1 is turned off.', fix: 'Check what http_tokens resolves to in every environment, or set metadata_options { http_tokens = "required" }.' }];
+    }
+    return [{ sev: 'high', title: 'IMDSv1 not disabled', detail: 'metadata_options does not set http_tokens = "required" (or http_endpoint = "disabled"), so the instance metadata service answers IMDSv1 requests, the path most SSRF credential thefts use.', fix: 'Add metadata_options { http_tokens = "required" }.' }];
+  }
+  // The root volume of an instance or launch configuration: encrypted only when root_block_device sets encrypted = true.
+  function rootEncFindings(b) {
+    const enc = subBlocks(b, 'root_block_device').map(r => boolOf(attr({ body: r.body, start: r.start }, 'encrypted')));
+    if (!enc.includes(true) && enc.includes('expr')) return [boolUnread('root_block_device encrypted', 'high', 'the root volume is encrypted')];
+    if (!enc.includes(true)) return [{ sev: 'high', title: 'Root volume not encrypted', detail: 'root_block_device does not set encrypted = true. The volume is encrypted only if EBS default encryption is on for the account and region.', fix: 'Add root_block_device { encrypted = true } and turn on EBS default encryption.' }];
+    return [];
+  }
+  function vpcRule(b, ctx, dir) {
+    return ruleFindings(Object.assign({ dir, from: num(attr(b, 'from_port')), to: num(attr(b, 'to_port')), proto: protoOf(attr(b, 'ip_protocol')),
+      line: ctx.lineAt(b.keyAt) }, cidrsOf(b, ['cidr_ipv4', 'cidr_ipv6'])));
+  }
+  function rdsFindings(b, ctx, cluster) {
+    const f = [];
+    const what = cluster ? 'RDS cluster' : 'RDS';
+    const pub = cluster ? null : boolOf(attr(b, 'publicly_accessible'));
+    if (pub === 'expr') {
+      f.push(boolUnread('publicly_accessible', 'high', 'the database has a public endpoint'));
+    } else if (pub === true) {
+      f.push({ sev: 'crit', title: 'RDS publicly accessible', detail: 'Database has a public endpoint.', fix: 'Set publicly_accessible = false. Access via VPC.' });
+    }
+    const enc = boolOf(attr(b, 'storage_encrypted'));
+    if (enc === 'expr') {
+      f.push(boolUnread('storage_encrypted', 'high', 'data at rest is encrypted'));
+    } else if (enc !== true) {
+      f.push({ sev: 'high', title: what + ' storage not encrypted', detail: 'storage_encrypted is false or unset. Data at rest unencrypted.', fix: 'Set storage_encrypted = true and kms_key_id to a CMK.' });
+    }
+    ['password', 'master_password'].forEach(k => {
+      const v = attr(b, k);
+      const p = lit(v);
+      if (p !== null && p !== '') {
+        const m = new RegExp('(^|\\n)[ \\t]*' + k + '[ \\t]*=').exec(topLevel(b.body));
+        const line = m ? ctx.lineAt(b.start + m.index + m[1].length) : undefined;
+        if (line) ctx.secretLines.add(line);
+        f.push({ sev: 'crit', title: what + ' password hardcoded', detail: k + ' is a literal string. Goes into state file as plaintext, into git history.', fix: 'Use random_password resource or Secrets Manager (manage_master_user_password = true).', line });
+      }
+    });
+    const userV = attr(b, cluster ? 'master_username' : 'username') || attr(b, 'master_username');
+    const user = lit(userV);
+    if (userV !== null && user === null) {
+      f.push({ sev: 'low', title: 'master username not read (not checked)', detail: 'The master username is set by a variable or expression, so this linter cannot tell whether it is a well-known admin name.', fix: 'Check what it resolves to, and pick a non-default name.' });
+    } else if (user !== null && DEFAULT_USERS.includes(user.toLowerCase())) {
+      f.push({ sev: 'low', title: 'Default master username: ' + user, detail: 'A well-known admin name is the first one a password-guessing attack tries.', fix: 'Pick a non-default master username.' });
+    }
+    const skip = boolOf(attr(b, 'skip_final_snapshot'));
+    if (skip === 'expr') {
+      f.push(boolUnread('skip_final_snapshot', 'med', 'a final backup is taken on destroy'));
+    } else if (skip === true) {
+      f.push({ sev: 'med', title: 'skip_final_snapshot = true', detail: 'No backup taken on destroy. Production loss.', fix: 'For production, set skip_final_snapshot = false and define final_snapshot_identifier.' });
+    }
+    const keep = num(attr(b, 'backup_retention_period'));
+    if (keep === null && has(b, 'backup_retention_period')) {
+      f.push({ sev: 'low', title: 'backup_retention_period not read (not checked)', detail: 'backup_retention_period is set by a variable or expression, so this linter cannot tell whether automated backups are kept.', fix: 'Check what it resolves to in every environment, or set it as a literal of at least 7.' });
+    } else if (keep === 0 || !has(b, 'backup_retention_period')) {
+      f.push({ sev: 'med', title: 'Backup retention not set or zero', detail: cluster ? 'backup_retention_period is unset, so the cluster keeps the default of one day.' : 'No automated backups.', fix: 'Set backup_retention_period to at least 7 (production: 14-35).' });
+    }
+    const keepSafe = boolOf(attr(b, 'deletion_protection'));
+    if (keepSafe === 'expr') {
+      f.push(boolUnread('deletion_protection', 'low', 'the ' + what + ' is protected from deletion'));
+    } else if (keepSafe !== true) {
+      f.push({ sev: 'low', title: 'Deletion protection off', detail: what + ' can be destroyed by a single terraform apply.', fix: 'Set deletion_protection = true for production.' });
+    }
+    return f;
+  }
+  function iamFindings(b, ctx) {
+    const f = [];
+    const given = policyOf(b, ctx);
+    if (given && given.unread) f.push(Object.assign({}, POLICY_UNREAD));
+    if (given && given.partly) f.push(POLICY_PARTLY('Policy'));
+    // Policy text is judged as read (decoded JSON, a heredoc, or a jsonencode object); otherwise the block itself.
+    const text = given && given.text !== undefined ? given.text : b.body;
+    // Each hit is judged as an Allow; statements whose effect is not a literal give one "not read" finding instead.
+    const acts = keyStatements(text, 'Action').filter(s => s.effect !== 'Deny');
+    const nots = keyStatements(text, 'NotAction', true).filter(s => s.effect !== 'Deny' && s.w !== 'star');
+    const res = keyStatements(text, 'Resource').filter(s => s.effect !== 'Deny' && s.cond !== true);
+    const allow = list => list.filter(s => s.effect === 'Allow');
+    if (allow(acts).some(s => s.star)) f.push(Object.assign({}, ACTION_STAR, { detail: 'Grants every action.' }));
+    else if (allow(acts).length || allow(nots).some(s => s.w === 'unread')) f.push(ACTIONS_UNREAD('Policy actions'));
+    if (allow(nots).some(s => s.w === null)) f.push(NOT_ACTION('Allow with NotAction'));
+    const freeRes = allow(res).filter(s => s.cond === false);
+    if (freeRes.some(s => s.star)) f.push(Object.assign({}, RESOURCE_STAR));
+    else if (freeRes.length) f.push(RESOURCES_UNREAD('Policy resources'));
+    if (allow(res).some(s => s.cond === 'expr')) f.push(COND_UNREAD('Statement condition'));
+    const sevs = acts.filter(s => s.effect === 'expr').map(s => (s.star ? 'crit' : 'high'))
+      .concat(nots.filter(s => s.effect === 'expr').map(() => 'high'))
+      .concat(res.filter(s => s.effect === 'expr').map(s => (s.star ? 'high' : 'med')));
+    if (sevs.length) f.push(EFFECT_UNREAD('Statement effect', sevs));
+    return f;
   }
 
+  // Strong key shapes anywhere in the file; secret-like names and high-entropy values in locals, variable defaults (plain,
+  // maps, lists and heredocs), providers and module inputs.
+  // Literal values in a stretch of HCL: `name = "..."` (also inside maps) and `name = <<EOF ... EOF` with no template.
+  // Each is { name, value, at } with `at` the offset of the line in `text`.
+  function literalPairs(text) {
+    const out = [];
+    const re = /(^|\n|[{,])[ \t]*"?([\w-]+)"?[ \t]*=[ \t]*/g;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      const vat = m.index + m[0].length;
+      const at = m.index + (m[1] === '\n' ? 1 : m[1].length);
+      if (text[vat] === '"') {
+        const e = skipString(text, vat);
+        const v = lit(text.slice(vat, e));
+        if (v !== null) out.push({ name: m[2], value: v, at });
+      } else if (text[vat] === '<' && text[vat + 1] === '<') {
+        const e = skipHeredoc(text, vat);
+        if (e > vat) {
+          const h = text.slice(vat, e);
+          const body = h.slice(h.indexOf('\n') + 1, h.lastIndexOf('\n')).trim();
+          if (!/(^|[^$])\$\{|(^|[^%])%\{/.test(body)) out.push({ name: m[2], value: body, at });
+          re.lastIndex = e;
+        }
+      }
+    }
+    return out;
+  }
+  const MODULE_META = /^(source|version|count|for_each|providers|depends_on)$/;
+  function secretFindings(src, blocks, ctx) {
+    const f = [];
+    const lines = src.split('\n');
+    lines.forEach((text, i) => {
+      const line = i + 1;
+      if (ctx.secretLines.has(line)) return;
+      const kind = strongKind(text);
+      if (kind) {
+        ctx.secretLines.add(line);
+        f.push({ sev: 'crit', title: 'Hardcoded secret: ' + kind, detail: 'Line ' + line + ' holds what looks like a real ' + kind + '. It ends up in git history and the state file. The value is not shown here.', fix: 'Remove it, rotate it now, and load it from Secrets Manager or SSM Parameter Store.', line, resource: 'line ' + line });
+      }
+    });
+    const judge = (where, name, value, off, alsoName) => {
+      if (value === '') return;
+      const line = ctx.lineAt(off);
+      if (ctx.secretLines.has(line)) return;
+      if ((SECRET_NAME.test(name) || (alsoName && SECRET_NAME.test(alsoName))) && value.length >= 8) {
+        ctx.secretLines.add(line);
+        f.push({ sev: 'crit', title: 'Secret-like value in ' + where + ': ' + name, detail: 'A literal value under a secret-looking name. It ends up in git history and the state file.', fix: 'Remove the literal; pass it in at apply time (TF_VAR_ or a secrets manager) and mark the variable sensitive.', line, resource: where });
+      } else if (highEntropy(value)) {
+        ctx.secretLines.add(line);
+        f.push({ sev: 'high', title: 'High-entropy string in ' + where + ': ' + name, detail: 'A long random-looking literal, the usual shape of a key or token.', fix: 'If it is a credential, remove it, rotate it and load it from a secrets manager.', line, resource: where });
+      }
+    };
+    blocks.forEach(b => {
+      if (b.kind === 'locals' || b.kind === 'module') {
+        const where = b.kind === 'locals' ? 'locals' : 'module "' + b.name + '"';
+        literalPairs(b.body).forEach(p => { if (b.kind !== 'module' || !MODULE_META.test(p.name)) judge(where, p.name, p.value, b.start + p.at); });
+      } else if (b.kind === 'provider') {
+        literalPairs(topLevel(b.body)).forEach(p => judge('provider "' + b.name + '"', p.name, p.value, b.start + p.at));
+      } else if (b.kind === 'variable') {
+        const where = 'variable "' + b.name + '"';
+        const a = attrAt(b, 'default');
+        if (a === null) return;
+        const v = a.value, off = b.start + a.at;
+        if (v[0] === '"') { const s = lit(v); if (s !== null) judge(where, b.name, s, off); return; }
+        if (v[0] === '<') { literalPairs('default = ' + v).forEach(p => judge(where, b.name, p.value, off)); return; }
+        if (v[0] === '{' || v[0] === '[') {
+          // Map entries are named by their key (and judged under the variable's name too); list items by the variable.
+          literalPairs(v).forEach(p => judge(where, p.name, p.value, off + p.at, b.name));
+          if (v[0] === '[') strings(v).forEach(x => { const s = lit('"' + x + '"'); if (s !== null) judge(where, b.name, s, off); });
+        }
+      }
+    });
+    return f;
+  }
+
+  // Lint pasted HCL. Returns { findings, blocks } or { error }.
+  function lint(raw) {
+    topCache = new Map();
+    ownerText = null; ownerMap = null;
+    dupKeys = new Map();
+    const src = stripComments(String(raw).replace(/\r\n?/g, '\n'));
+    const starts = [0];
+    for (let i = 0; i < src.length; i++) if (src[i] === '\n') starts.push(i + 1);
+    const lineAt = off => { let lo = 0, hi = starts.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (starts[mid] <= off) lo = mid; else hi = mid - 1; } return lo + 1; };
+    const blocks = parseBlocks(src);
+    const resources = blocks.filter(b => b.kind === 'resource' || b.kind === 'data');
+    const typeCache = new Map();
+    const ofType = t => { if (!typeCache.has(t)) typeCache.set(t, blocks.filter(o => o.kind === 'resource' && o.type === t)); return typeCache.get(t); };
+    const ctx = { blocks, lineAt, ofType, secretLines: new Set() };
+    const findings = [];
+    const unchecked = new Set(), notJudged = [];
+    let checked = 0;
+    const id = b => (b.kind === 'data' ? 'data.' : '') + b.type + '.' + b.name;
+    const add = (b, list) => list.forEach(item => findings.push(Object.assign({ resource: id(b), line: lineAt(b.keyAt) }, item, item.line ? {} : { line: lineAt(b.keyAt) })));
+    resources.forEach(b => {
+      const rule = RULES[b.kind === 'data' ? 'data.' + b.type : b.type];
+      // A bucket's companion resources (public access block, SSE, versioning, ACL) are read by the bucket they point at;
+      // one whose bucket is not in the paste is judged on its own and its bucket checks are named as not checked.
+      if (!rule && b.kind === 'resource' && COMPANIONS.includes(b.type)) {
+        checked++;
+        if (!ofType('aws_s3_bucket').some(bk => pointsAt(b, bk) !== false)) add(b, loneCompanion(b, ctx));
+        return;
+      }
+      // A rule returns null when the block carries none of the settings it judges (an optional resource policy unset).
+      const out = rule ? rule(b, ctx) : null;
+      if (out === null) { unchecked.add((b.kind === 'data' ? 'data.' : '') + b.type); notJudged.push(id(b)); return; }
+      checked++;
+      add(b, out);
+    });
+    // A key a rule read that is set more than once in one block: only its first value was read.
+    dupKeys.forEach((key, at) => {
+      const b = resources.filter(r => r.start <= at && at <= r.end).sort((x, y) => y.start - x.start)[0];
+      if (b) findings.push({ sev: 'med', title: key + ' set more than once (not checked)', detail: key + ' is set more than once in one block. Terraform refuses a file like this, and this linter read only the first value, so the value that was meant was not checked.', fix: 'Keep one ' + key + ' line, then lint again.', resource: id(b), line: lineAt(at) });
+    });
+    blocks.filter(b => b.kind === 'module').forEach(b => notJudged.push('module.' + b.name));
+    // Blocks the parser could not read in full: a block with no closing brace, a block line that did not parse.
+    blocks.filter(b => b.unclosed).forEach(b => findings.push({ sev: 'med', title: 'Block not read in full (not checked)', detail: (b.kind === 'resource' || b.kind === 'data' ? id(b) : b.kind + (b.name ? ' "' + b.name + '"' : '')) + ' has no closing brace, so where it ends is a guess; the blocks after it were read on their own.', fix: 'Close the block, then lint again.', resource: b.kind === 'resource' || b.kind === 'data' ? id(b) : b.kind, line: lineAt(b.keyAt) }));
+    unparsedBlockLines(src, blocks).forEach(at => findings.push({ sev: 'med', title: 'Block line not read (not checked)', detail: 'Line ' + lineAt(at) + ' starts a block this linter could not parse (Terraform wants the labels and the opening brace on one line), so the block was not checked.', fix: 'Write it as resource "type" "name" { on one line, then lint again.', resource: 'line ' + lineAt(at), line: lineAt(at) }));
+    findings.push(...secretFindings(src, blocks, ctx));
+    if (!blocks.length && !findings.length) {
+      return { error: 'No resource blocks found. Expected: resource "aws_..." "name" { ... }' };
+    }
+    // The one gate. Every check that could not be read is a finding whose title ends in "(not checked)": a value that is
+    // not a literal, a policy, statement, condition or principal that was not read, a block not read in full. They are
+    // gathered here and named (which resource, which setting). The clean line is shown only when there is no finding at
+    // all, so it can never sit beside a check that was not read.
+    const gate = findings.filter(f => UNREAD_TITLE.test(f.title)).map(f => f.resource + ': ' + f.title.replace(UNREAD_TITLE, ''));
+    const skipped = notJudged.length ? 'no rules exist for ' + [...unchecked].concat(notJudged.filter(n => /^module\./.test(n))).join(', ') + (notJudged.some(n => /^module\./.test(n)) ? ' (a module\'s resources are not in the paste)' : '') : '';
+    if (!findings.length) {
+      // The clean headline only when at least one block was judged and every block was; otherwise say what was not.
+      const types = [...unchecked].concat(notJudged.filter(n => /^module\./.test(n))).join(', ');
+      const title = !checked ? (types ? 'Nothing checked: no rules for ' + types : 'Nothing checked: no resource blocks in the paste')
+        : notJudged.length ? 'No issues in ' + checked + ' of ' + (checked + notJudged.length) + ' blocks; no rules for ' + types
+        : 'No issues found by static analysis';
+      findings.push({ sev: 'info', title, detail: 'Pattern-based check found no flagged constructs in ' + checked + ' of ' + resources.length + ' resource block(s)' + (skipped ? '; ' + skipped : '') + '. Not a guarantee, also run tfsec, Checkov, and terraform-compliance.', fix: '', resource: '', line: 0 });
+      return { findings, blocks: resources.length };
+    }
+    if (gate.length) {
+      findings.push({ sev: 'info', title: 'Not checked: ' + gate.length + ' setting(s) this linter could not read', detail: gate.join('; ') + '. These were not judged, so this result does not say they are safe.', fix: 'Write those values as literals, or check them in every environment with terraform plan and a policy tool.', resource: '', line: 0 });
+    }
+    if (notJudged.length) {
+      findings.push({ sev: 'info', title: 'Not checked: blocks with no rules here', detail: notJudged.join(', ') + ': ' + skipped + '.', fix: 'Check these with tfsec, Checkov or terraform-compliance.', resource: '', line: 0 });
+    }
+    return { findings, blocks: resources.length };
+  }
+  globalThis.HclLint = { lint };
+
   function analyze() {
-    const raw = $('input').value.trim();
-    if (!raw) {
+    const raw = $('input').value;
+    if (!raw.trim()) {
       $('results').innerHTML = '<div class="results-empty">No HCL provided.</div>';
       return;
     }
-    const blocks = parseBlocks(raw);
-    if (!blocks.length) {
-      $('results').innerHTML = '<div class="error-box">No resource blocks found. Expected: resource "aws_..." "name" { ... }</div>';
+    const out = lint(raw);
+    if (out.error) {
+      $('results').innerHTML = '<div class="error-box">' + escapeHtml(out.error) + '</div>';
       return;
     }
-    const findings = [];
-    blocks.forEach(b => {
-      const rule = RULES[b.type];
-      if (rule) {
-        rule(b, blocks).forEach(item => findings.push(Object.assign({}, item, { resource: b.type + '.' + b.name, line: b.line })));
-      }
-    });
-    if (!findings.length) {
-      findings.push({ sev: 'info', title: 'No issues found by static analysis', detail: 'Pattern-based check found no flagged constructs across ' + blocks.length + ' resource block(s). Not a guarantee, also run tfsec, Checkov, and terraform-compliance.', fix: '', resource: '', line: 0 });
-    }
-    render(findings);
+    render(out.findings);
   }
 
   function render(findings) {

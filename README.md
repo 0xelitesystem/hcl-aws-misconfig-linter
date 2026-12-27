@@ -10,7 +10,7 @@ Single HTML file. No build step, no dependencies, no network calls.
 
 1. Paste the contents of one or more `.tf` files into the Terraform HCL box, or click a sample button (S3 + SG, RDS + Lambda, IAM + KMS).
 2. Click Lint.
-3. Read the findings, each tagged with a severity from critical to info.
+3. Read the findings, each tagged with a severity from critical to info. A value a check needs that comes from a variable or a function is marked not checked, never safe, and so is a block this tool has no rules for.
 4. Click Clear to start again.
 
 ## Why this exists
@@ -19,20 +19,18 @@ A public bucket or an open security group usually starts as one line of Terrafor
 
 ## What it checks
 
-This version does not yet check everything this README lists: `aws_rds_cluster`, `aws_iam_role_policy`, `aws_instance` and security-group egress are not checked at all. It also does not read every way Terraform can write a setting, such as values from variables, locals or `file()`, `dynamic` and list-form blocks, separate rule resources like `aws_security_group_rule`, a policy document, a policy's `NotPrincipal` and `NotAction` keys, or a `Condition` that applies to only one statement. On input like that, "No issues found by static analysis" means it was not checked; a fix is on the way.
-
-Resource-level rules across eight common AWS resource types:
+Resource-level rules across common AWS resource types, including:
 
 - **`aws_s3_bucket`**, public ACLs, missing versioning, missing server-side encryption, missing block-public-access
-- **`aws_security_group`**, ingress from `0.0.0.0/0` on sensitive ports (22, 3389, 3306, 5432, 6379, 27017), egress to `0.0.0.0/0` on all ports
+- **`aws_security_group`**, ingress from `0.0.0.0/0` or `::/0` on sensitive ports (such as 22, 3389, 3306, 5432, 6379 and 27017) or on a port range that covers one, egress to `0.0.0.0/0` or `::/0` on all ports. Every CIDR in a list is read, and the same checks run on `aws_security_group_rule` and `aws_vpc_security_group_ingress_rule` / `egress_rule`.
 - **`aws_db_instance` / `aws_rds_cluster`**, `publicly_accessible = true`, missing `storage_encrypted`, missing `backup_retention_period`, default master usernames
-- **`aws_iam_policy` / `aws_iam_role_policy`**, wildcard actions on wildcard resources (cross-references the iam-policy-analyzer rule set)
+- **`aws_iam_policy`, `aws_iam_role_policy`, `aws_iam_user_policy`, `aws_iam_group_policy` and the `aws_iam_policy_document` data source**, `Action: "*"`, `Resource: "*"` with no `Condition`
 - **`aws_instance`**, IMDSv1 not disabled, public IP on private subnets, missing root-volume encryption
 - **`aws_lambda_function`**, environment variables that look like secrets, missing tracing, no reserved concurrency
-- **`aws_kms_key`**, `enable_key_rotation = false`, overly permissive key policies
+- **`aws_kms_key`**, key rotation off or unset, no deletion window set, a key policy open to any principal, or through `NotPrincipal` to all but the listed ones, with no `Condition` that limits who can use it. A key policy from `file()`, a variable or a policy document not in the paste is marked not checked.
 - **`aws_cloudtrail`**, single-region trails, no log file validation, no KMS encryption
 
-Plus a secret heuristic that flags string literals matching AWS access keys, generic API tokens, private key headers, and high-entropy strings in `locals` and `variable default` blocks.
+Plus a secret check that flags AWS access key IDs, private key headers and Stripe, GitHub and Slack tokens anywhere in the paste, and secret-named or high-entropy values in `locals`, `variable` defaults, module arguments and provider blocks.
 
 ## Severity scale
 
@@ -41,7 +39,7 @@ Plus a secret heuristic that flags string literals matching AWS access keys, gen
 | critical | Public exposure of data or credentials, hardcoded secrets |
 | high | Encryption disabled, broad network exposure, missing audit logging |
 | medium | Missing defense-in-depth control |
-| low | Hygiene (missing tags, weak naming) |
+| low | Hygiene (missing tracing, no KMS deletion window set, default master usernames) |
 | info | Pattern flagged for review without strong recommendation |
 
 ## What this is NOT
@@ -73,7 +71,7 @@ No build step. The whole tool is one `index.html` file with inline CSS and JavaS
 
 ## Samples
 
-Three samples are wired to header buttons: a public S3 bucket, an open security group with hardcoded credentials, and a misconfigured RDS instance.
+Three sample buttons load: a public S3 bucket with an open security group; an RDS instance and a Lambda function with hardcoded secrets; and a wildcard IAM policy with a KMS key and a CloudTrail trail.
 
 ## Related repositories
 
