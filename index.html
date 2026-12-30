@@ -114,7 +114,18 @@ footer { max-width: 1300px; margin: 24px auto 0; text-align: center; font-size: 
 }
 :root { color-scheme: dark; }
 :root[data-theme="light"] { color-scheme: light; }
+
+/* accessibility: tag text on the plain surface, AA by math in both themes; 12px floor; 44px targets */
+:root[data-theme="light"] { --crit: #a82d14; --high: #8a4d00; --med: #6b5600; --low: #2d6b00; --info: #0f5c60; }
+.tag.crit, .tag.high, .tag.med, .tag.low, .tag.info, .tag.pss-r, .tag.pss-b, .tag.pss-p { background: transparent; border: 1px solid currentColor; }
+.tag, .finding-resource, .finding-fix, .finding-fix strong, footer, .pss-bar { font-size: 12px; }
+button, .theme-btn { min-height: 44px; }
+footer a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 4px; }
+.finding-head > *, .finding-title, .finding-resource, .finding-detail, .finding-fix { overflow-wrap: anywhere; min-width: 0; }
+#results:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:root:not([data-theme="light"]) .finding-fix strong { color: #a78bfa; }
 </style>
+<script>if (window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches) document.documentElement.setAttribute('data-theme', 'light');</script>
 </head>
 <body>
 <header>
@@ -138,7 +149,7 @@ footer { max-width: 1300px; margin: 24px auto 0; text-align: center; font-size: 
   </section>
   <section class="panel">
     <h2>Findings</h2>
-    <div id="results" class="results">
+    <div id="results" class="results" tabindex="0" role="region" aria-label="Findings">
       <div class="results-empty">Paste HCL and click Lint.</div>
     </div>
   </section>
@@ -148,6 +159,7 @@ footer { max-width: 1300px; margin: 24px auto 0; text-align: center; font-size: 
 (function() {
   const $ = id => document.getElementById(id);
   const themeBtn = $('theme-btn');
+  themeBtn.textContent = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
   themeBtn.addEventListener('click', () => {
     const t = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', t);
